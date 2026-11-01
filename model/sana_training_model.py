@@ -48,6 +48,7 @@ class SanaTrainingModel:
 
     transformer_ema: Optional[nn.Module] = None  # main EMA shadow weights
     ema_working_dir: Optional[str] = None         # set by _init_sana_ema when ema_device='disk'
+    dpo_reference_transformer: Optional[nn.Module] = None  # frozen reference for DPO (when --dpo_reference is set)
     teacher_transformer: Optional[nn.Module] = None  # frozen snapshot teacher for distillation
     self_flow_proj_head: Optional[nn.Module] = None
 

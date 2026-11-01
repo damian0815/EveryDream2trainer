@@ -123,6 +123,11 @@ def _add_sana_args(parser) -> None:
     # DPO arguments
     parser.add_argument("--dpo_beta", type=float, default=0.1,
                         help="DPO temperature/scale factor")
+    parser.add_argument("--dpo_signal_clip", type=float, default=10.0,
+                        help="Clamp DPO preference signal to [-clip, clip] to prevent collapse (default: 10.0)")
+    parser.add_argument("--dpo_reference", type=str, default=None,
+                        help="Frozen reference for DPO: path to a transformer safetensors file, or 'frozen' "
+                             "(snapshot of the model at training start). If unset, the EMA is used.")
 
 
 def _setup_sana_args(args: Namespace) -> Namespace:
@@ -198,6 +203,14 @@ def _setup_sana_args(args: Namespace) -> Namespace:
             args.ema_device = "cuda"
         if not getattr(args, 'ema_decay_rate', None):
             args.ema_decay_rate = 0.9999
+
+    # Validate --dpo_reference
+    dpo_ref = getattr(args, 'dpo_reference', None)
+    if dpo_ref is not None and dpo_ref != 'frozen' and not os.path.isfile(dpo_ref):
+        raise ValueError(
+            f"--dpo_reference must be 'frozen' or a path to an existing transformer safetensors file "
+            f"(got: {dpo_ref!r})"
+        )
 
     return args
 
@@ -764,7 +777,58 @@ def train_sana_step(
             [model_pred, target, loss_full],
             dim=-2
         ).detach().clone().cpu()
-        del model_pred, target, loss_full
+        del loss_full
+
+        # Diffusion-DPO RLHF loss
+        has_dpo = nibble.get('dpo_bad') is not None
+        _ref = getattr(model, 'dpo_reference_transformer', None)
+        if _ref is None:
+            _ref = model.transformer_ema
+        if has_dpo and _ref is None:
+            logging.warning("DPO requested but no reference model available; skipping DPO this step")
+            has_dpo = False
+        if has_dpo:
+            dpo_bad_images = nibble["dpo_bad"]
+            dpo_mask = dpo_bad_images.sum(dim=[1, 2, 3]) != 0
+
+            if dpo_mask.any():
+                if args.offload_vae:
+                    model.load_vae_to_device(device)
+                z_bad = repeat_with_oom_handling(
+                    initial_slice_size=tv.forward_slice_size,
+                    callback=lambda sz: _encode_latents(
+                        model, dpo_bad_images[dpo_mask], device, slice_size=sz),
+                    oom_log_info=f"OOM gs:{tv.global_step} DPO VAE encode bad",
+                )
+                if args.offload_vae:
+                    model.load_vae_to_device('cpu')
+
+                dpo_loss_1d, dpo_info = compute_sana_dpo_loss(
+                    policy_transformer=model.transformer,
+                    reference_transformer=_ref,
+                    noise_scheduler=model.noise_scheduler,
+                    z_good=clean_latents[dpo_mask],
+                    z_bad=z_bad,
+                    y=y[dpo_mask],  # text embeddings
+                    y_mask=y_mask[dpo_mask],  # text attention mask
+                    timesteps=timesteps[dpo_mask],
+                    noise=noise[dpo_mask],
+                    beta=args.dpo_beta,
+                    slice_size=tv.forward_slice_size,
+                    model_pred_good=model_pred[dpo_mask],
+                    target_good=target[dpo_mask],
+                    signal_clip=getattr(args, 'dpo_signal_clip', 10.0),
+                )
+
+                # Replace the loss for DPO images
+                loss_1d[dpo_mask] = dpo_loss_1d
+
+                if log_writer is not None:
+                    log_writer.add_scalar("loss/dpo", dpo_loss_1d.mean().item(),
+                                          global_step=tv.global_step)
+                    log_writer.add_scalar("loss/dpo_signal", dpo_info["dpo_signal"].mean().item(),
+                                          global_step=tv.global_step)
+        del model_pred, target
 
         # Self-Flow representation loss
         has_ema_teacher = model.transformer_ema is not None
@@ -839,50 +903,6 @@ def train_sana_step(
             if log_writer is not None and (tv.global_step + 1) % args.log_step == 0:
                 log_writer.add_scalar("loss/self_flow", l_rep_1d.mean().item(), global_step=tv.global_step)
             loss_1d = loss_1d + args.self_flow_gamma * l_rep_1d
-
-        # Diffusion-DPO RLHF loss
-        has_dpo = (nibble.get("dpo_bad") is not None and random.random() < getattr(args, 'dpo_p', 0))
-        if has_dpo:
-            dpo_bad_images = nibble["dpo_bad"]
-            dpo_mask = dpo_bad_images.sum(dim=[1, 2, 3]) != 0
-
-            if dpo_mask.any():
-                loss_1d = loss_1d * (~dpo_mask).float()
-
-                if args.offload_vae:
-                    model.load_vae_to_device(device)
-                z_bad = repeat_with_oom_handling(
-                    initial_slice_size=tv.forward_slice_size,
-                    callback=lambda sz: _encode_latents(
-                        model, dpo_bad_images[dpo_mask], device, slice_size=sz),
-                    oom_log_info=f"OOM gs:{tv.global_step} DPO VAE encode bad",
-                )
-                if args.offload_vae:
-                    model.load_vae_to_device('cpu')
-
-                dpo_loss_1d, dpo_info = compute_sana_dpo_loss(
-                    policy_transformer=model.transformer,
-                    reference_transformer=model.transformer_ema,
-                    noise_scheduler=model.noise_scheduler,
-                    z_good=clean_latents[dpo_mask],
-                    z_bad=z_bad,
-                    y=y[dpo_mask],
-                    y_mask=y_mask[dpo_mask],
-                    timesteps=timesteps[dpo_mask],
-                    noise=noise[dpo_mask],
-                    beta=getattr(args, 'dpo_beta', 0.1),
-                    slice_size=tv.forward_slice_size,
-                    model_pred_good=model_pred[dpo_mask],
-                    target_good=target[dpo_mask],
-                )
-
-                loss_1d[dpo_mask] += dpo_loss_1d
-
-                if log_writer is not None:
-                    log_writer.add_scalar("loss/dpo", dpo_loss_1d.mean().item(),
-                                          global_step=tv.global_step)
-                    log_writer.add_scalar("loss/dpo_signal", dpo_info["dpo_signal"].mean().item(),
-                                          global_step=tv.global_step)
 
         # Log CD vs non-CD loss
         log_data.loss_log_step_cd.append(
@@ -1324,6 +1344,31 @@ def main_sana() -> None:
             model.transformer_ema = None
             model.ema_working_dir = None
             model.lora_ema = None
+
+        # Optional frozen reference for DPO (stable KL anchor, prevents collapse).
+        dpo_ref = getattr(args, 'dpo_reference', None)
+        if dpo_ref is not None:
+            import copy as _copy
+            import safetensors.torch as _st
+            from diffusers import SanaTransformer2DModel as _STM
+            logging.info(f"DPO: setting up frozen reference from {dpo_ref!r}")
+            if dpo_ref == 'frozen':
+                ref = _copy.deepcopy(model.transformer)
+            else:
+                # path to a safetensors file: clone arch, load weights
+                ref = _copy.deepcopy(model.transformer)
+                sd = _st.load_file(dpo_ref, device='cpu')
+                missing, unexpected = ref.load_state_dict(sd, strict=False)
+                if missing:
+                    logging.warning(f"DPO ref load: missing keys (first 5): {missing[:5]}")
+                if unexpected:
+                    logging.warning(f"DPO ref load: unexpected keys (first 5): {unexpected[:5]}")
+                del sd
+            ref = ref.to(device, dtype=model.transformer.dtype)
+            ref.requires_grad_(False)
+            ref.eval()
+            model.dpo_reference_transformer = ref
+            logging.info("DPO: frozen reference ready")
 
         if not _is_dispatched(model.transformer):
             model.transformer.to(device)

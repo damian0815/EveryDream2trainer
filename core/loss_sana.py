@@ -147,6 +147,7 @@ def compute_sana_dpo_loss(
     slice_size: int = None,
     model_pred_good: torch.Tensor = None,
     target_good: torch.Tensor = None,
+    signal_clip: float = 3.0,
 ) -> Tuple[torch.Tensor, dict]:
     """
     Diffusion-DPO loss for SANA flow-matching.
@@ -186,6 +187,7 @@ def compute_sana_dpo_loss(
                 beta=beta, slice_size=None,
                 model_pred_good=model_pred_good[start:end] if model_pred_good is not None else None,
                 target_good=target_good[start:end] if target_good is not None else None,
+                signal_clip=signal_clip,
             )
             results_loss.append(loss_s)
             for k in results_info:
@@ -233,6 +235,8 @@ def compute_sana_dpo_loss(
 
     # DPO signal and loss
     dpo_signal = -beta * ((err_policy_good - err_ref_good) - (err_policy_bad - err_ref_bad))
+    # Clamp to prevent DPO collapse from extreme preference margins.
+    dpo_signal = torch.clamp(dpo_signal, min=-signal_clip, max=signal_clip)
     loss_1d = -F.logsigmoid(dpo_signal)
 
     info = {

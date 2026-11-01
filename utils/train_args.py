@@ -488,8 +488,6 @@ def build_argparser(
     argparser.add_argument("--anchor_reg_cpu_offload", action=argparse.BooleanOptionalAction,
         default=False,
         help="Store base parameter copies on CPU to save GPU memory (slower due to transfers).")
-    argparser.add_argument("--dpo_p", type=float, default=0.0,
-        help="Probability of DPO loss per step (0.0 = disabled)")
     argparser.add_argument("--load_dpo_bad", action=argparse.BooleanOptionalAction, default=False,
         help="Load .dpobad images during hydration (required for DPO)")
 

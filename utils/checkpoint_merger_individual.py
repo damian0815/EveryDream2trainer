@@ -39,7 +39,11 @@ def merge_safetensors(paths, alphas, output_path, ramp_blockwise=None):
                 # implicitly when we skip the path but keep its alpha in normalization
                 # computation) so we can just skip this file and continue to the next one
                 continue
-            st = safe_open(path, framework='pt', device='cpu')
+            try:
+                st = safe_open(path, framework='pt', device='cpu')
+            except (FileNotFoundError, OSError) as e:
+                raise RuntimeError(f"Failed to open safetensors file: {path}. Make sure the file exists and is a valid safetensors file.") from e
+
             max_block_index = max(int(key.split('.')[1])
                                   for key in st.keys()
                                   if 'transformer_blocks' in key)
