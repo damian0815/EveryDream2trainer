@@ -51,6 +51,13 @@
 4. **VAE dtype handling is wrong** — the code documenting "video mode VAE must stay float32"
    has those lines commented out, so the Wan VAE runs in bf16.
    → **CONFIRMED** (D4): official pins `vae.weight_dtype: float32` in the training config.
+   → **g12.7 follow-up (2026-11-02):** the *runtime* fix (`--sana_video_vae_dtype fp32`)
+   was itself silently degraded under the shipped config: quantized loading
+   (`te_quantization: int4`) uses `device_map`, whose dispatch hooks made the reload guard
+   skip with a one-line warning — so no training probe had ever actually run the fp32 VAE
+   (g12.4's trace overlays g12.1's within noise, proving the skip). `_ensure_video_vae_fp32`
+   now rebuilds the VAE undispatched in fp32 on the dispatched VAE's device for any load
+   regime, and a non-honorable failure raises instead of leaving bf16 in place.
 5. **Config files shipped with the video example are broken** — `optimizer-adamw8bit.json` is
    missing from the repo root and `sample_prompts_sanavideo.json` is not valid JSON.
    → **CONFIRMED as ED-side breakage** (D8): no upstream counterpart; startup `FileNotFoundError`.

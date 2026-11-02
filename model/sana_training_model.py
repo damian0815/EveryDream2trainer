@@ -32,6 +32,62 @@ def _is_dispatched(module: nn.Module) -> bool:
     return hasattr(module, '_hf_hook') or getattr(module, 'hf_quantizer', None) is not None
 
 
+def _ensure_video_vae_fp32(pipe, model_id, vae_cls=None) -> None:
+    """Replace pipe.vae with a TRUE-float32 AutoencoderKLWan (official video weight_dtype).
+
+    bd g12.7: --sana_video_vae_dtype fp32 must never silently degrade to bf16. The old
+    guard skipped whenever the pipeline was device_map-dispatched — which shipped
+    te_quantization int4 ALWAYS triggers, even though the VAE itself is never quantized
+    (it only inherits pipeline-level dispatch hooks). Rebuild the VAE fresh in fp32
+    (an upcast cannot undo the bf16-rounded load — see 2up.3 D4b), undispatched:
+
+      - dispatched VAE: capture the device its parameters actually sit on and place the
+        rebuilt fp32 module there, so training sees it on-device with no accelerate hooks
+        (the regular, now-functional load_vae_to_device() handles any later offload);
+      - plain CPU load (te_quantization none): leave it on CPU — downstream device
+        placement handles it exactly as for every other freshly built component.
+
+    Raises RuntimeError rather than continuing with a bf16 VAE when fp32 cannot be
+    honored: silent degradation of an explicitly requested parity flag invalidated the
+    g12.4 probe, so the only acceptable failure modes are success or a loud stop.
+    """
+    if vae_cls is None:
+        from diffusers import AutoencoderKLWan as vae_cls
+
+    old_vae = pipe.vae
+    try:
+        old_device = next(old_vae.parameters()).device
+    except StopIteration:
+        old_device = torch.device("cpu")
+    dispatched = _is_dispatched(old_vae)
+
+    try:
+        new_vae = vae_cls.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32)
+    except Exception as exc:
+        raise RuntimeError(
+            "--sana_video_vae_dtype fp32 cannot be honored: rebuilding the Wan VAE in float32 "
+            f"from {model_id} (subfolder='vae') failed: {exc}"
+        ) from exc
+
+    if dispatched and old_device.type != "cpu":
+        new_vae.to(old_device)
+    pipe.vae = new_vae
+    del old_vae
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()  # return the bf16 VAE's segments to the allocator
+
+    probe = next(pipe.vae.parameters())
+    if probe.dtype != torch.float32:
+        raise RuntimeError(
+            f"--sana_video_vae_dtype fp32: rebuilt VAE came back as {probe.dtype}, not float32"
+        )
+    logging.info(
+        " * [sana-video] VAE re-loaded in float32 (official weight_dtype)"
+        f" on {probe.device}, undispatched"
+        + (" (replaced device_map-dispatched bf16 VAE, bd g12.7)" if dispatched else "")
+    )
+
+
 @dataclass
 class SanaTrainingModel:
     """Holds all SANA model components for training."""
@@ -251,15 +307,10 @@ def load_sana_model(args: Namespace) -> SanaTrainingModel:
     # pipeline loaded the (F32-stored) VAE weights through bf16, and an upcast
     # cannot undo that rounding. Load the VAE afresh in fp32 instead; the port's
     # stored weights are true F32 (verified on the harness box, bd 2up.3).
+    # bd g12.7: this now works under quantized (device_map-dispatched) loading too,
+    # and raises instead of silently leaving a bf16 VAE.
     if is_video and getattr(args, "sana_video_vae_dtype", "bf16") == "fp32":
-        if _is_dispatched(pipe.vae):
-            logging.warning(" * [sana-video] --sana_video_vae_dtype fp32 skipped: VAE is "
-                            "device_map-dispatched (quantized loading); leaving bf16")
-        else:
-            from diffusers import AutoencoderKLWan
-            pipe.vae = AutoencoderKLWan.from_pretrained(
-                args.model_id, subfolder="vae", torch_dtype=torch.float32)
-            logging.info(" * [sana-video] VAE re-loaded in float32 (official weight_dtype)")
+        _ensure_video_vae_fp32(pipe, args.model_id)
 
     for p in pipe.text_encoder.parameters():
         p.requires_grad_(False)
