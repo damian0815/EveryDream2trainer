@@ -25,3 +25,4 @@ notebooks
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+remote_downloads/
