@@ -188,6 +188,7 @@ class SampleGenerator:
         self.use_compel = True
         self.show_progress_bars = True
         self.generate_pretrain_samples = False
+        self.generate_end_samples = True  # end-of-run generation; JSON key can disable (bd g12.3). Default True = shipped behavior.
         self.use_penultimate_clip_layer = use_penultimate_clip_layer
         self.guidance_rescale = guidance_rescale
         self.is_ztsnr = is_ztsnr
@@ -278,6 +279,7 @@ class SampleGenerator:
             self.num_inference_steps = config.get('num_inference_steps', self.num_inference_steps)
             self.show_progress_bars = config.get('show_progress_bars', self.show_progress_bars)
             self.generate_pretrain_samples = config.get('generate_pretrain_samples', self.generate_pretrain_samples)
+            self.generate_end_samples = config.get('generate_end_samples', self.generate_end_samples)
             self.sample_steps = config.get('generate_samples_every_n_steps', self.sample_steps)
             self.sample_epochs = config.get('generate_samples_every_n_epochs', self.sample_epochs)
             self.external_gen_enabled = config.get('external_gen_enabled', False)

@@ -1500,13 +1500,16 @@ def train_sana_loop(
     save_sana_model(final_ckpt_path, model=model, optimizer=ed_optimizer, global_step=global_step,
                     num_samples=tv.total_trained_samples_count, lora=args.lora)
 
-    logging.info(f" * generating final samples...")
-    _, batch = next(enumerate(data_loader))
-    generate_samples(model=model, sample_generator=sample_generator,
-                     global_step=tv.global_step, batch=batch,
-                     args=args, device=device, log_folder=logdir,
-                     log_time=log_time, train_dtype=model.dtype,
-                     vae_dtype=None)
+    if sample_generator.generate_end_samples:
+        logging.info(f" * generating final samples...")
+        _, batch = next(enumerate(data_loader))
+        generate_samples(model=model, sample_generator=sample_generator,
+                         global_step=tv.global_step, batch=batch,
+                         args=args, device=device, log_folder=logdir,
+                         log_time=log_time, train_dtype=model.dtype,
+                         vae_dtype=None)
+    else:
+        logging.info(" * end-of-run samples disabled (generate_end_samples=false) — skipping")
 
     total_elapsed_time = time.time() - training_start_time
     logging.info(f"{Fore.CYAN}Training complete{Style.RESET_ALL}")

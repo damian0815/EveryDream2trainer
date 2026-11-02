@@ -1709,7 +1709,7 @@ def main(args):
                 logging.error("Validation threw an exception: " + str(e))
                 traceback.print_exc()
 
-        if _is_main and not sample_generator.should_generate_samples(global_step=tv.global_step-1, local_step=step):
+        if _is_main and sample_generator.generate_end_samples and not sample_generator.should_generate_samples(global_step=tv.global_step-1, local_step=step):
             print("generating final samples")
             # free up memory we might need for samples
             tv.clear_accumulated_loss()

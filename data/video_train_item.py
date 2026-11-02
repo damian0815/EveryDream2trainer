@@ -188,7 +188,7 @@ class VideoTrainItem:
         avg_fps = float(stream.average_rate) if stream.average_rate else 30.0
         fps_inv = 1.0 / max(avg_fps, 1.0)
 
-        logging.info(f"Loading video frames from {self.pathname} - [{self.start_time}-{self.end_time}] @ {avg_fps} fps")
+        #logging.info(f"Loading video frames from {self.pathname} - [{self.start_time}-{self.end_time}] @ {avg_fps} fps")
 
         # Seek to a keyframe at/before start_time instead of decoding from frame 0,
         # whose cost grows linearly with start_time (bd EveryDream2trainer-0l6).
