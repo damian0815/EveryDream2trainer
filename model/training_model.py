@@ -1063,11 +1063,14 @@ def find_last_lora(logdir):
     """
     Finds the last LoRA adapter checkpoint in the logdir, recursively.
     LoRA adapter dirs (loadable via pipe.load_lora_weights) are identified by
-    adapter_config.json, written by save_lora_weights.
+    adapter_config.json, written by save_lora_weights. SANA LoRA saves add
+    model_id.txt (save_sana_lora). model_index.json is deliberately NOT a
+    marker here: it identifies full-model dirs that load_lora_weights cannot
+    read.
     """
     return find_last_checkpoint(
         logdir,
-        markers=("adapter_config.json", "model_index.json", "model_id.txt")
+        markers=("adapter_config.json", "model_id.txt")
     )
 
 

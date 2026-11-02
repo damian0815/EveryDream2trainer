@@ -8,8 +8,8 @@ Walks ``--root`` (default: current directory), keeps the ``*.safetensors`` files
 look like transformer checkpoints (state dicts containing ``transformer_blocks.*``
 keys, which is what ``checkpoint_merger_individual.merge_safetensors`` understands),
 shows them as a checkbox list, gives you one editable alpha per selected file
-(plus optional ``ZEROS`` slots), an output path box, an optional blockwise ramp, and
-then runs the merge in a worker thread with a live progress bar.
+(plus optional ``ZEROS`` slots), an output path box, and then runs the merge in a
+worker thread with a live progress bar.
 
 Browsing and scanning only need the standard library; ``torch`` and ``safetensors``
 are imported lazily when a merge is actually started.
@@ -26,6 +26,7 @@ import importlib
 import importlib.util
 import json
 import locale
+import math
 import os
 import re
 import shlex
@@ -67,8 +68,11 @@ SKIP_DIR_NAMES = {
 SKIP_DIR_SUFFIXES = (".egg-info", ".dist-info")
 
 NUMERIC_CHARS = set("0123456789.+-eE")
+# -1 means "the terminal's default colour" once use_default_colors() has run;
+# COLOR_DEFAULT is not exported by every platform's curses build.
+COLOR_DEFAULT = getattr(curses, "COLOR_DEFAULT", -1) if curses else -1
 WEIGHT_VALUE_WIDTH = 12  # columns of the editable number cell in a weight row
-FIXED_VALUE_WIDTH = 200  # the output/ramp boxes are only limited by the pane width
+FIXED_VALUE_WIDTH = 200  # the output box is only limited by the pane width
 
 MIN_WIDTH = 60
 MIN_HEIGHT = 18
@@ -276,47 +280,69 @@ def sort_checkpoints(files: Sequence[CheckpointFile], sort_key: str) -> List[Che
 
 
 class TextBox:
-    """A tiny mutable line editor, shared by every editable field in the UI."""
+    """A tiny mutable line editor, shared by every editable field in the UI.
 
-    def __init__(self, text: str = "", allowed: Optional[Set[str]] = None) -> None:
+    ``replacing`` implements select-on-focus: the first character typed throws away
+    the old content, so moving to a weight box and typing '3' gives '3', not '13'.
+    Any cursor movement or editing of existing text cancels it.
+    """
+
+    def __init__(self, text: str = "", allowed: Optional[Set[str]] = None, replacing: bool = False) -> None:
         self.text = text
         self.cursor = len(text)
         self.allowed = allowed
+        self.replacing = replacing
+
+    def select(self) -> None:
+        self.replacing = True
 
     def set(self, text: str) -> None:
         self.text = text
         self.cursor = len(text)
+        self.replacing = False
 
     def insert(self, character: str) -> bool:
         if self.allowed is not None and character not in self.allowed:
             return False
+        if self.replacing:
+            self.text = character
+            self.cursor = 1
+            self.replacing = False
+            return True
         self.text = self.text[:self.cursor] + character + self.text[self.cursor:]
         self.cursor += 1
         return True
 
     def backspace(self) -> None:
+        self.replacing = False
         if self.cursor == 0:
             return
         self.text = self.text[:self.cursor - 1] + self.text[self.cursor:]
         self.cursor -= 1
 
     def delete(self) -> None:
+        self.replacing = False
         self.text = self.text[:self.cursor] + self.text[self.cursor + 1:]
 
     def clear(self) -> None:
         self.text = ""
         self.cursor = 0
+        self.replacing = False
 
     def left(self) -> None:
+        self.replacing = False
         self.cursor = max(0, self.cursor - 1)
 
     def right(self) -> None:
+        self.replacing = False
         self.cursor = min(len(self.text), self.cursor + 1)
 
     def home(self) -> None:
+        self.replacing = False
         self.cursor = 0
 
     def end(self) -> None:
+        self.replacing = False
         self.cursor = len(self.text)
 
     def nudge(self, amount: float) -> None:
@@ -339,12 +365,13 @@ class WeightRow:
 
     @classmethod
     def for_file(cls, path: str, value: float = 1.0) -> "WeightRow":
-        return cls(box=TextBox(format_number(value), NUMERIC_CHARS), path=path)
+        """A freshly ticked file: its weight is pre-selected, so typing replaces it."""
+        return cls(box=TextBox(format_number(value), NUMERIC_CHARS, replacing=True), path=path)
 
     @classmethod
     def zeros(cls, value: float = 1.0) -> "WeightRow":
         """A ZEROS slot defaults to weight 1.0, since diluting is the whole point."""
-        return cls(box=TextBox(format_number(value), NUMERIC_CHARS))
+        return cls(box=TextBox(format_number(value), NUMERIC_CHARS, replacing=True))
 
     def label(self, root: str = "") -> str:
         if self.is_zeros:
@@ -369,7 +396,6 @@ class MergePlan:
     paths: List[str]
     alphas: List[float]
     output_path: str
-    ramp_blockwise: Optional[List[Tuple[int, float]]] = None
 
     def normalized_alphas(self) -> List[float]:
         total = sum(self.alphas)
@@ -388,7 +414,7 @@ def format_number(value: float) -> str:
 
 
 def parse_number(text: str) -> Tuple[Optional[float], Optional[str]]:
-    """Parse one weight/ramp value into ``(value, error)``."""
+    """Parse one weight value into ``(value, error)``."""
     stripped = text.strip()
     if not stripped:
         return None, "empty"
@@ -396,68 +422,9 @@ def parse_number(text: str) -> Tuple[Optional[float], Optional[str]]:
         value = float(stripped)
     except ValueError:
         return None, f"not a number: {stripped!r}"
-    if value != value or value in (float("inf"), float("-inf")):
+    if not math.isfinite(value):
         return None, f"not finite: {stripped!r}"
     return value, None
-
-
-def parse_int(text: str) -> Tuple[Optional[int], Optional[str]]:
-    stripped = text.strip()
-    if not stripped:
-        return None, "empty"
-    try:
-        return int(stripped), None
-    except ValueError:
-        return None, f"not an integer: {stripped!r}"
-
-
-def parse_ramp_points(text: str) -> Tuple[Optional[List[Tuple[int, float]]], Optional[str]]:
-    """Parse ``"0 0.2 20 0.8"`` into ``[(0, 0.2), (20, 0.8)]`` sorted by block index."""
-    stripped = text.strip().replace(",", " ")
-    if not stripped:
-        return None, None
-    tokens = stripped.split()
-    if len(tokens) % 2 != 0:
-        return None, "ramp points must be (block index, alpha) pairs"
-    points: List[Tuple[int, float]] = []
-    for index in range(0, len(tokens), 2):
-        block, error = parse_int(tokens[index])
-        if error is not None:
-            return None, f"ramp block index {tokens[index]!r}: {error}"
-        alpha, error = parse_number(tokens[index + 1])
-        if error is not None:
-            return None, f"ramp alpha {tokens[index + 1]!r}: {error}"
-        points.append((int(block), float(alpha)))
-    if len({block for block, _ in points}) != len(points):
-        return None, "ramp block indexes must be unique"
-    points.sort(key=lambda point: point[0])
-    return points, None
-
-
-def build_ramp_blockwise(from_text: str, to_text: str, points_text: str,
-                         num_real_files: int) -> Tuple[Optional[List[Tuple[int, float]]], Optional[str]]:
-    """Resolve the two mutually exclusive ramp inputs into a list of ramp points."""
-    points, error = parse_ramp_points(points_text)
-    if error is not None:
-        return None, error
-    has_from, has_to = bool(from_text.strip()), bool(to_text.strip())
-    if points and (has_from or has_to):
-        return None, "use either the ramp from/to boxes or the ramp points box, not both"
-    if not has_from and not has_to:
-        return points, None
-    if has_from != has_to:
-        return None, "the ramp needs both a 'from' and a 'to' block index"
-    if num_real_files != 2:
-        return None, f"the simple ramp needs exactly 2 real files (got {num_real_files})"
-    first, error = parse_int(from_text)
-    if error is not None:
-        return None, f"ramp 'from' {error}"
-    last, error = parse_int(to_text)
-    if error is not None:
-        return None, f"ramp 'to' {error}"
-    if first == last:
-        return None, "ramp 'from' and 'to' block indexes must differ"
-    return [(int(first), 0.0), (int(last), 1.0)], None
 
 
 def default_output_path(paths: Sequence[str], fallback_root: str) -> str:
@@ -479,10 +446,6 @@ def describe_plan(plan: MergePlan) -> str:
     for path, alpha, weight in zip(plan.paths, plan.alphas, plan.normalized_alphas()):
         name = ZEROS_MARKER if path.upper() == ZEROS_MARKER else path
         lines.append(f"  {format_number(alpha):>10}  ({weight * 100:5.1f}%)  {name}")
-    if plan.ramp_blockwise:
-        points = ", ".join(f"block {index} -> {format_number(alpha)}" for index, alpha in plan.ramp_blockwise)
-        lines.append(f"  blockwise ramp: {points}  (per-file alphas are ignored by the merger)")
-        lines.append("  with a ramp, file #1 is the base and the rest are the target")
     lines.append(f"  output: {plan.output_path}")
     return "\n".join(lines)
 
@@ -493,15 +456,6 @@ def build_cli_command(repo_root: str, plan: MergePlan) -> str:
     argv = [sys.executable or "python", script, *plan.paths]
     argv += ["--alphas"] + [format_number(alpha) for alpha in plan.alphas]
     argv += ["--output", plan.output_path]
-    if plan.ramp_blockwise:
-        simple = len(plan.ramp_blockwise) == 2 and [alpha for _, alpha in plan.ramp_blockwise] == [0.0, 1.0]
-        if simple:
-            argv += ["--ramp_blockwise_from", str(plan.ramp_blockwise[0][0]),
-                     "--ramp_blockwise_to", str(plan.ramp_blockwise[1][0])]
-        else:
-            argv += ["--ramp_blockwise_complex"]
-            for index, alpha in plan.ramp_blockwise:
-                argv += [str(index), format_number(alpha)]
     return " ".join(shlex.quote(argument) for argument in argv)
 
 
@@ -512,6 +466,8 @@ def build_cli_command(repo_root: str, plan: MergePlan) -> str:
 
 @dataclasses.dataclass
 class PlanCheck:
+    """The outcome of validating the form: a plan, plus errors and warnings."""
+
     errors: List[str] = dataclasses.field(default_factory=list)
     warnings: List[str] = dataclasses.field(default_factory=list)
     plan: Optional[MergePlan] = None
@@ -521,8 +477,7 @@ class PlanCheck:
         return not self.errors and self.plan is not None
 
 
-def build_plan(rows: Sequence[WeightRow], output_text: str, ramp_from_text: str,
-               ramp_to_text: str, ramp_points_text: str,
+def build_plan(rows: Sequence[WeightRow], output_text: str,
                known: Optional[Dict[str, CheckpointFile]] = None) -> PlanCheck:
     """Turn the form state into a :class:`MergePlan`, with errors and warnings."""
     check = PlanCheck()
@@ -558,13 +513,7 @@ def build_plan(rows: Sequence[WeightRow], output_text: str, ramp_from_text: str,
         else:
             check.warnings.append(f"relative path may not resolve later: {path}")
 
-    ramp, error = build_ramp_blockwise(ramp_from_text, ramp_to_text, ramp_points_text, len(real_paths))
-    if error is not None:
-        check.errors.append(error)
-
     if check.errors:
-        return check
-    if not output_path:
         return check
 
     if known:
@@ -575,16 +524,10 @@ def build_plan(rows: Sequence[WeightRow], output_text: str, ramp_from_text: str,
         if len(groups) > 1:
             detail = " vs ".join("+".join(names) for names in groups.values())
             check.warnings.append(f"selected files have different state_dict keys: {detail}")
-        if ramp:
-            blocks = [known[path].max_block_index for path in real_paths if path in known]
-            highest = max((block for block in blocks if block is not None), default=None)
-            for index, _ in ramp:
-                if highest is not None and index > highest:
-                    check.warnings.append(f"ramp block {index} is past the last block ({highest})")
     if os.path.exists(output_path):
         check.warnings.append(f"will overwrite existing file {output_path}")
 
-    check.plan = MergePlan(paths=paths, alphas=alphas, output_path=output_path, ramp_blockwise=ramp)
+    check.plan = MergePlan(paths=paths, alphas=alphas, output_path=output_path)
     return check
 
 
@@ -660,10 +603,9 @@ class MergeProgress:
             self.file_index = index
             self.num_files = total
 
-    def set_keys_done(self, done: int, total: int) -> None:
+    def set_keys_done(self, done: int) -> None:
         with self.lock:
             self.keys_done = done
-            self.keys_total = max(1, total)
 
     def set_keys_total(self, total: int) -> None:
         with self.lock:
@@ -683,13 +625,19 @@ def make_tqdm_standin(progress: MergeProgress, log: Callable[[str], None]) -> ty
     """Build a ``tqdm`` look-alike that feeds :class:`MergeProgress` instead of a bar.
 
     ``checkpoint_merger_individual`` uses tqdm in two nested shapes (an outer bar over
-    files, an inner bar over the keys of each file) plus ``pbar.write()`` for blockwise
-    ramp information. Substituting it keeps tqdm's terminal writes off the curses screen
-    and gives us honest per-tensor progress instead of a per-file bar.
+    files, an inner bar over the keys of each file). Substituting it keeps tqdm's
+    terminal writes off the curses screen and gives us honest per-tensor progress
+    instead of a per-file bar.
     """
     depth = {"level": 0}
 
     class ProgressStandin:
+        """Reports one tqdm-shaped loop into the shared MergeProgress object.
+
+        ``_level`` is 0 for the outer file loop and 1 for the inner tensor loop, which
+        is how the progress bar ends up measuring tensors rather than whole files.
+        """
+
         def __init__(self, iterable=None, total=None, **_kwargs):
             self._items = list(iterable) if iterable is not None else []
             self._total = total if total is not None else len(self._items)
@@ -724,7 +672,7 @@ def make_tqdm_standin(progress: MergeProgress, log: Callable[[str], None]) -> ty
             if self._level == 0:
                 progress.set_file_index(self._done, self._total)
             else:
-                progress.set_keys_done(self._done, self._total)
+                progress.set_keys_done(self._done)
 
         def update(self, count: int = 1) -> None:
             self._advance(count)
@@ -758,8 +706,7 @@ def execute_merge(plan: MergePlan, progress: MergeProgress, log: Callable[[str],
         log(f"created output folder {output_directory}")
     log("merge plan:\n" + describe_plan(plan))
     with redirect_merger_progress(progress, log) as module:
-        module.merge_safetensors(paths=plan.paths, alphas=plan.alphas,
-                                 output_path=plan.output_path, ramp_blockwise=plan.ramp_blockwise)
+        module.merge_safetensors(paths=plan.paths, alphas=plan.alphas, output_path=plan.output_path)
         progress.set_saving()
     progress.finish()
     return plan.output_path
@@ -780,9 +727,9 @@ HELP_LINES = [
     "  o t ............. cycle sort order / toggle 'only transformers'",
     "  r x ............. rescan the root / stop a running scan early",
     "",
-    "FORM pane (one row per selected file, then output and ramp)",
+    "FORM pane (one weight row per selected file, then the output path)",
     "  up/down j/k ...... pick the row to edit    typing edits that row",
-    "  left/right b/f ... move the text cursor    ctrl-a/ctrl-e start/end",
+    "  left/right ....... move the text cursor    ctrl-a/ctrl-e start/end",
     "  [ ] .............. nudge that weight by -/+ 0.05",
     "  { } .............. move that weight row up/down (reorders files)",
     "  d z = ............ delete row / add a ZEROS row (starts at 1.0) / all weights 1.0",
@@ -792,6 +739,7 @@ HELP_LINES = [
     "LOG pane",
     "  l to focus, up/down to scroll, c to clear",
     "",
+    "  a highlighted value is selected: the next character typed replaces it",
     "  ? F1 help    q quit    the merger itself is utils/checkpoint_merger_individual.py",
 ]
 
@@ -824,6 +772,8 @@ def format_time(stamp: float) -> str:
 
 @dataclasses.dataclass
 class Rect:
+    """A pane's position and size on the screen."""
+
     x: int
     y: int
     width: int
@@ -834,7 +784,7 @@ class Rect:
 class FormField:
     """One editable row of the form pane."""
 
-    kind: str  # weight | output | ramp_from | ramp_to | ramp_points
+    kind: str  # weight | output
     label: str
     box: TextBox
     row_index: Optional[int] = None
@@ -864,10 +814,11 @@ class MergerTUI:
         self.rows: List[WeightRow] = []
         self.filter_box = TextBox("", None)
         self.filter_active = False
-        self.output_box = TextBox("", None)
-        self.ramp_from_box = TextBox("", NUMERIC_CHARS)
-        self.ramp_to_box = TextBox("", NUMERIC_CHARS)
-        self.ramp_points_box = TextBox("", NUMERIC_CHARS)
+        # The merged file defaults to the current folder (not the scanned root, which is
+        # usually a data/run tree); it follows the selection's common folder until edited.
+        self.default_output_folder = os.getcwd()
+        self.auto_output = os.path.join(self.default_output_folder, "merged.safetensors")
+        self.output_box = TextBox(self.auto_output, None)
 
         self.pane = 0  # 0 files, 1 form, 2 log
         self.file_cursor = 0
@@ -927,7 +878,7 @@ class MergerTUI:
                     self._describe_pending()
             self._describe_pending()
             self._report_scan_summary()
-        except Exception as error:  # noqa: BLE001 - a bad folder must never kill the UI
+        except Exception as error:  # noqa: BLE001  pylint: disable=broad-exception-caught
             self.log_line(f"scan failed: {type(error).__name__}: {error}")
         finally:
             self.scanning = False
@@ -971,6 +922,13 @@ class MergerTUI:
             self.selected.append(path)
         self.sync_rows_with_selection()
 
+    def output_suggestion_for(self, paths: Sequence[str]) -> None:
+        """Refresh the output path box, but only while the user has not typed over it."""
+        suggested = default_output_path(paths, self.default_output_folder)
+        if self.output_box.text in ("", self.auto_output):
+            self.output_box.set(suggested)
+            self.auto_output = suggested
+
     def sync_rows_with_selection(self) -> None:
         """Keep the weight rows in tick order; drop rows for unticked files."""
         kept = [row for row in self.rows if row.is_zeros or row.path in self.selected]
@@ -979,8 +937,7 @@ class MergerTUI:
             if path not in existing:
                 kept.append(WeightRow.for_file(path))
         self.rows = kept
-        if not self.output_box.text:
-            self.output_box.set(default_output_path(self.selected, self.root))
+        self.output_suggestion_for(self.selected)
         self.form_cursor = min(self.form_cursor, max(0, len(self.fields()) - 1))
 
     def select_all_visible(self) -> None:
@@ -993,6 +950,7 @@ class MergerTUI:
         self.selected = []
         self.rows = []
         self.form_cursor = 0
+        self.output_suggestion_for(self.selected)
 
     def invert_visible(self) -> None:
         for file in self.visible_files():
@@ -1004,10 +962,10 @@ class MergerTUI:
         row = self.rows.pop(index)
         if row.path in self.selected:
             self.selected.remove(str(row.path))
-        self.form_cursor = min(self.form_cursor, max(0, len(self.fields()) - 1))
+        self.focus_field(self.form_cursor)
 
     def move_row(self, offset: int) -> None:
-        """Reorder weight rows - the merger treats row #1 as the ramp base."""
+        """Reorder weight rows for readability (the merged result does not depend on order)."""
         if not self.rows:
             return
         index = min(self.form_cursor, len(self.rows) - 1)
@@ -1015,7 +973,7 @@ class MergerTUI:
         if not 0 <= target < len(self.rows):
             return
         self.rows[index], self.rows[target] = self.rows[target], self.rows[index]
-        self.form_cursor = target
+        self.focus_field(target)
 
     def visible_files(self) -> List[CheckpointFile]:
         needle = self.filter_box.text.strip().lower()
@@ -1033,9 +991,6 @@ class MergerTUI:
         fields = [FormField("weight", row.label(self.root), row.box, index)
                   for index, row in enumerate(self.rows)]
         fields.append(FormField("output", "output path", self.output_box))
-        fields.append(FormField("ramp_from", "ramp from block", self.ramp_from_box))
-        fields.append(FormField("ramp_to", "ramp to block", self.ramp_to_box))
-        fields.append(FormField("ramp_points", "ramp points", self.ramp_points_box))
         return fields
 
     def current_field(self) -> Optional[FormField]:
@@ -1044,16 +999,19 @@ class MergerTUI:
             return None
         return fields[min(max(self.form_cursor, 0), len(fields) - 1)]
 
-    def field_of_kind(self, kind: str) -> FormField:
-        """The single non-weight field of a given kind (output / ramp_*)."""
-        for field in self.fields():
-            if field.kind == kind:
-                return field
-        raise KeyError(f"unknown field kind: {kind}")
+    def focus_field(self, index: int) -> None:
+        """Move the form cursor and mark that field's text as selected for typing over."""
+        fields = self.fields()
+        if not fields:
+            self.form_cursor = 0
+            return
+        self.form_cursor = min(max(0, index), len(fields) - 1)
+        field = self.current_field()
+        if field is not None:
+            field.box.select()
 
     def plan_check(self) -> PlanCheck:
-        return build_plan(self.rows, self.output_box.text, self.ramp_from_box.text,
-                          self.ramp_to_box.text, self.ramp_points_box.text, self.files_by_path)
+        return build_plan(self.rows, self.output_box.text, self.files_by_path)
 
     # -- merging -----------------------------------------------------------
 
@@ -1096,7 +1054,7 @@ class MergerTUI:
         except ImportError as error:
             self.log_line(f"cannot import the merger: {error}")
             self.show_message("merging needs torch + safetensors in this python env", error=True)
-        except BaseException as error:  # noqa: BLE001 - report everything to the log pane
+        except BaseException as error:  # noqa: BLE001  pylint: disable=broad-except
             self.log_line(f"merge failed: {type(error).__name__}: {error}")
             self.show_message(f"merge failed: {error}", error=True)
         finally:
@@ -1145,20 +1103,26 @@ class MergerTUI:
         if key in (ord("y"), ord("Y")) and action is not None:
             action()
 
+    def _select_pane(self, pane: int) -> None:
+        """Focus a pane; entering the form pane selects its current field."""
+        self.pane = pane % 3
+        self.filter_active = False
+        if self.pane == 1:
+            self.focus_field(self.form_cursor)
+
     def _handle_global_key(self, key: int) -> bool:
         if key == ord("q"):
             return self._quit()
         if key == 9:  # TAB
-            self.pane = (self.pane + 1) % 3
-            self.filter_active = False
+            self._select_pane(self.pane + 1)
         elif key == curses.KEY_BTAB:
-            self.pane = (self.pane - 1) % 3
+            self._select_pane(self.pane - 1)
         elif key == ord("m"):
             self.prompt_merge()
         elif key == ord("c"):
             self._log_command()
         elif key == ord("l"):
-            self.pane = 2
+            self._select_pane(2)
         elif key == ord("r"):
             self.stop_scan = False
             self.start_scan()
@@ -1215,7 +1179,7 @@ class MergerTUI:
             self.only_transformer = not self.only_transformer
         elif key in (10, 13):
             self.pane = 1
-            self.form_cursor = 0
+            self.focus_field(0)
         else:
             return False
         return True
@@ -1265,16 +1229,16 @@ class MergerTUI:
             box.insert(chr(key))
             return True
         if key in (curses.KEY_UP, ord("k")):
-            self.form_cursor = max(0, self.form_cursor - 1)
+            self.focus_field(self.form_cursor - 1)
             return True
         if key in (curses.KEY_DOWN, ord("j")):
-            self.form_cursor = min(max(0, len(self.fields()) - 1), self.form_cursor + 1)
+            self.focus_field(self.form_cursor + 1)
             return True
         if key == curses.KEY_PPAGE:
-            self.form_cursor = max(0, self.form_cursor - 5)
+            self.focus_field(self.form_cursor - 5)
             return True
         if key == curses.KEY_NPAGE:
-            self.form_cursor = min(max(0, len(self.fields()) - 1), self.form_cursor + 5)
+            self.focus_field(self.form_cursor + 5)
             return True
         if box is None:
             return False
@@ -1304,10 +1268,11 @@ class MergerTUI:
             self.delete_row(self.form_cursor)
         elif key == ord("z"):
             self.rows.append(WeightRow.zeros())
-            self.form_cursor = len(self.rows) - 1
+            self.focus_field(len(self.rows) - 1)
         elif key == ord("="):
             for row in self.rows:
                 row.box.set("1")
+            self.focus_field(self.form_cursor)
         elif key in (10, 13):
             self.prompt_merge()
         else:
@@ -1348,13 +1313,13 @@ class MergerTUI:
             return
         pairs = [
             ("title", curses.COLOR_WHITE, curses.COLOR_BLUE),
-            ("header", curses.COLOR_YELLOW, curses.COLOR_DEFAULT),
-            ("tick", curses.COLOR_GREEN, curses.COLOR_DEFAULT),
+            ("header", curses.COLOR_YELLOW, COLOR_DEFAULT),
+            ("tick", curses.COLOR_GREEN, COLOR_DEFAULT),
             ("active", curses.COLOR_BLACK, curses.COLOR_CYAN),
-            ("field", curses.COLOR_MAGENTA, curses.COLOR_DEFAULT),
-            ("warn", curses.COLOR_YELLOW, curses.COLOR_DEFAULT),
-            ("error", curses.COLOR_RED, curses.COLOR_DEFAULT),
-            ("dim", curses.COLOR_BLUE, curses.COLOR_DEFAULT),
+            ("field", curses.COLOR_MAGENTA, COLOR_DEFAULT),
+            ("warn", curses.COLOR_YELLOW, COLOR_DEFAULT),
+            ("error", curses.COLOR_RED, COLOR_DEFAULT),
+            ("dim", curses.COLOR_BLUE, COLOR_DEFAULT),
         ]
         for index, (name, foreground, background) in enumerate(pairs, start=1):
             try:
@@ -1460,24 +1425,21 @@ class MergerTUI:
 
     def draw_form_pane(self, rect: Rect) -> None:
         check = self.plan_check()
-        ramp_active = bool(check.plan and check.plan.ramp_blockwise)
         normalized = check.plan.normalized_alphas() if check.plan else []
         self.put(rect.y, rect.x, clip(FORM_TITLE, rect.width), self.style("header", bold=True))
-        line = rect.y + 1
-        line = self.draw_weight_rows(rect, line, normalized, ramp_active)
-        line = self.draw_fixed_fields(rect, line)
-        self.draw_plan_status(rect, line, check, ramp_active)
+        line = self.draw_weight_rows(rect, rect.y + 1, normalized)
+        line = self.draw_output_field(rect, line)
+        self.draw_plan_status(rect, line, check)
 
     def weight_label_width(self, rect: Rect) -> int:
         """Room left for the file name: pane width minus index, brackets and percent."""
         return max(10, rect.width - 34)
 
     def weight_rows_height(self, rect: Rect) -> int:
-        """Available weight rows: pane height minus title, hint, blank, 4 fields, status."""
-        return rect.height - (1 + 1 + 1 + 4 + 1 + 3)
+        """Available weight rows: pane height minus titles, hint, blank, output, status."""
+        return rect.height - 8
 
-    def draw_weight_rows(self, rect: Rect, line: int, normalized: Sequence[float],
-                         ramp_active: bool) -> int:
+    def draw_weight_rows(self, rect: Rect, line: int, normalized: Sequence[float]) -> int:
         available = max(1, self.weight_rows_height(rect))
         hidden = max(0, len(self.rows) - available)
         hint = " weights   z ZEROS  d delete  = all 1.0  [ ] nudge  { } reorder"
@@ -1497,39 +1459,34 @@ class MergerTUI:
             active = index == self.form_cursor and self.pane == 1
             weight = normalized[index] * 100 if index < len(normalized) else 0.0
             text = (f" {'>' if active else ' '}{index + 1:>3} {clip(row.label(self.root), label_width):<{label_width}} "
-                    f"[{clip(row.box.text, WEIGHT_VALUE_WIDTH)}] {weight:5.1f}%"
-                    + ("  (ignored by ramp)" if ramp_active else ""))
+                    f"[{clip(row.box.text, WEIGHT_VALUE_WIDTH)}] {weight:5.1f}%")
             style = self.style("active", bold=True) if active else (self.style("dim") if row.is_zeros else 0)
             self.put(line + position, rect.x, clip(text, rect.width), style)
+            if active and row.box.replacing:
+                # the value is "selected": the next character typed replaces it
+                self.put(line + position, value_column, clip(row.box.text, WEIGHT_VALUE_WIDTH),
+                         style | curses.A_REVERSE)
             self.field_at_line[index] = (line + position, value_column)
         if not self.rows:
             self.put(line, rect.x, clip("(tick files on the left)", rect.width), self.style("dim"))
             line += 1
         return line + 1
 
-    def draw_fixed_fields(self, rect: Rect, line: int) -> int:
-        specs = [
-            ("output", "output"),
-            ("ramp_from", "ramp from blk"),
-            ("ramp_to", "ramp to blk"),
-            ("ramp_points", "ramp points"),
-        ]
-        for position, (kind, label) in enumerate(specs):
-            field_index = len(self.rows) + position
-            box = self.field_of_kind(kind).box
-            active = self.pane == 1 and self.form_cursor == field_index
-            box_width = max(8, rect.width - 22)
-            text = f" {'>' if active else ' '}{label:<14}[{clip(box.text, box_width)}]"
-            self.put(line + position, rect.x, clip(text, rect.width),
-                     self.style("active", bold=True) if active else self.style("field"))
-            self.field_at_line[field_index] = (line + position, rect.x + 17)
-        return line + len(specs) + 1
+    def draw_output_field(self, rect: Rect, line: int) -> int:
+        field_index = len(self.rows)
+        box = self.output_box
+        active = self.pane == 1 and self.form_cursor == field_index
+        box_width = max(8, rect.width - 22)
+        label = "output path"
+        self.put(line, rect.x, clip(f" {'>' if active else ' '}{label:<14}"
+                                    f"[{clip(box.text, box_width)}]", rect.width),
+                 self.style("active", bold=True) if active else self.style("field"))
+        if active and box.replacing:
+            self.put(line, rect.x + 17, clip(box.text, box_width), curses.A_REVERSE)
+        self.field_at_line[field_index] = (line, rect.x + 17)
+        return line + 2
 
-    def draw_plan_status(self, rect: Rect, line: int, check: PlanCheck, ramp_active: bool) -> None:
-        if ramp_active:
-            self.put(line, rect.x, clip("ramp on: file #1 is the base, alphas ignored", rect.width),
-                     self.style("tick", bold=True))
-            line += 1
+    def draw_plan_status(self, rect: Rect, line: int, check: PlanCheck) -> None:
         if check.errors:
             self.put(line, rect.x, clip("x " + " | ".join(check.errors), rect.width), self.style("error"))
             return
@@ -1555,9 +1512,9 @@ class MergerTUI:
         if self.is_merging() or (self.progress is not None and self.progress.saving):
             bar_width = max(6, rect.width - 24)
             filled = int(round(fraction * bar_width))
-            bar = "[" + "#" * filled + "-" * (bar_width - filled) + "]"
+            progress_bar = "[" + "#" * filled + "-" * (bar_width - filled) + "]"
             self.put(rect.y + rect.height - 1, rect.x,
-                     clip(f" {bar} {fraction * 100:5.1f}% {detail}", rect.width), self.style("tick", bold=True))
+                     clip(f" {progress_bar} {fraction * 100:5.1f}% {detail}", rect.width), self.style("tick", bold=True))
 
     def draw_hint_bar(self, width: int, height: int) -> None:
         panes = ["files", "form", "log"]
@@ -1593,7 +1550,8 @@ class MergerTUI:
             return
         row, column = position
         limit = WEIGHT_VALUE_WIDTH if field.is_weight else FIXED_VALUE_WIDTH
-        self.move_cursor(row, column + min(field.box.cursor, limit))
+        offset = 0 if field.box.replacing else min(field.box.cursor, limit)
+        self.move_cursor(row, column + offset)
 
     def move_cursor(self, y: int, x: int) -> None:
         height, width = self.screen.getmaxyx()

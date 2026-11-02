@@ -214,6 +214,12 @@ class TestDpoSpatialAlignment(unittest.TestCase):
 
 class TestRotationAugmentation(unittest.TestCase):
 
+    def tearDown(self) -> None:
+        for file in DATA_PATH.glob("img_*"):
+            file.unlink()
+
+        return super().tearDown()
+
     def test_compute_max_rotation_angle_unconstrained(self):
         angle = _compute_max_rotation_angle(2000, 2000, 1024, 1024, 30.0)
         self.assertAlmostEqual(angle, 30.0, places=2)
