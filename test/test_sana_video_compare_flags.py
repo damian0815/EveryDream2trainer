@@ -117,6 +117,47 @@ class TestComparisonArgDefaults(unittest.TestCase):
             _parse_sana(["--model_id", VIDEO_MODEL_ID, "--sana_fixed_timesteps", ",,"])
 
 
+class TestParamDrift(unittest.TestCase):
+    """--param_drift_every recorder (bd g12.1): aggregates ONLY trainable tensors."""
+
+    def test_stats_and_csv(self):
+        import tempfile as _tf
+        from train_sana import _record_param_drift
+
+        tf_m = types.SimpleNamespace()
+        tf_m.parameters = lambda: iter([
+            torch.tensor([3.0, 4.0], requires_grad=True),          # trainable, l2=5
+            torch.tensor([100.0], requires_grad=False),            # frozen: ignored
+        ])
+        model = types.SimpleNamespace(transformer=tf_m)
+        with _tf.TemporaryDirectory() as d:
+            row = _record_param_drift(model, 10, None, d)
+            self.assertAlmostEqual(row["l2"], 5.0)
+            self.assertAlmostEqual(row["mean_abs"], 3.5)
+            self.assertEqual(row["max_abs"], 4.0)
+            self.assertEqual(row["nonfinite"], 0)
+            self.assertEqual(row["trainable_elems"], 2)
+            line = open(os.path.join(d, "param_drift.csv")).read().strip().splitlines()
+            self.assertEqual(len(line), 2)  # header + row
+            self.assertTrue(line[1].startswith("10,") and "5" in line[1])
+            row2 = _record_param_drift(model, 20, None, d)  # appends
+            line = open(os.path.join(d, "param_drift.csv")).read().strip().splitlines()
+            self.assertEqual(len(line), 3)
+
+    def test_nan_counted(self):
+        from train_sana import _record_param_drift
+        tf_m = types.SimpleNamespace()
+        tf_m.parameters = lambda: iter([torch.tensor([float("nan"), 1.0], requires_grad=True)])
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as d:
+            row = _record_param_drift(types.SimpleNamespace(transformer=tf_m), 1, None, d)
+            self.assertEqual(row["nonfinite"], 1)
+
+    def test_default_off(self):
+        args = _parse_sana(["--model_id", VIDEO_MODEL_ID])
+        self.assertEqual(args.param_drift_every, 0)
+
+
 class TestTrainingFlowShift(unittest.TestCase):
     """set_training_shift must mirror __init__'s grid math with the given shift."""
 

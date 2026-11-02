@@ -169,6 +169,11 @@ def _add_sana_args(parser) -> None:
                         help="Directory for the 1:1 comparison harness's stage dumps "
                              "(doc/SANA_VIDEO_DEBUG.md §1). When set, the effective post-shift "
                              "sigma/timestep schedule is saved and logged at startup. Default: off.")
+    parser.add_argument("--param_drift_every", type=int, default=0,
+                        help="Every N optimizer steps, log aggregate L2/mean/max norms of the "
+                             "trainable transformer tensors to tensorboard (param_drift/*) and to "
+                             "param_drift.csv in the logdir. Detects slow bf16 master-weight blowup "
+                             "(bd g12.1 failure-signature capture). 0 (default) = off, zero cost.")
     parser.add_argument("--debug_dump_dir", type=str, default=None,
                         help="Comparison-harness 10-stage tensor dumps (bead 2up.3, "
                              "utils/stage_dump.py): writes <dir>/ours/NN_<stage>[_sub]_KKKK.pt + "
@@ -573,6 +578,45 @@ def _encode_latents(
     out = latents.to(model.dtype) * model.vae.config.scaling_factor
     stage_dump.dump_stage(out, Stage.LATENTS_SCALED)
     return out
+
+
+@torch.no_grad()
+def _record_param_drift(model, global_step: int, log_writer, logdir) -> dict:
+    """Aggregate stats of the TRAINABLE transformer tensors -> tensorboard +
+    param_drift.csv in the logdir (bd g12.1; opt-in via --param_drift_every).
+    Cleanly detects slow bf16 master-weight blowup: norms grow monotonically
+    while loss may still look normal. Returns the row dict (for tests)."""
+    trainable = [p for p in model.transformer.parameters() if p.requires_grad]
+    if not trainable:
+        return {}
+    sum_sq, sum_abs, mx, nelems, bad = 0.0, 0.0, 0.0, 0, 0
+    for p in trainable:
+        d = p.detach().double()
+        sum_sq += float(d.pow(2).sum())
+        sum_abs += float(d.abs().sum())
+        mx = max(mx, float(d.abs().max()))
+        nelems += d.numel()
+        bad += int((~torch.isfinite(d)).sum())
+    row = {
+        "step": global_step,
+        "l2": sum_sq ** 0.5,
+        "mean_abs": sum_abs / nelems,
+        "max_abs": mx,
+        "nonfinite": bad,
+        "trainable_elems": nelems,
+    }
+    if log_writer is not None:
+        log_writer.add_scalar("param_drift/l2", row["l2"], global_step=global_step)
+        log_writer.add_scalar("param_drift/mean_abs", row["mean_abs"], global_step=global_step)
+        log_writer.add_scalar("param_drift/max_abs", row["max_abs"], global_step=global_step)
+        log_writer.add_scalar("param_drift/nonfinite", row["nonfinite"], global_step=global_step)
+    csv_path = os.path.join(logdir, "param_drift.csv")
+    new_file = not os.path.exists(csv_path)
+    with open(csv_path, "a", encoding="utf-8") as f:
+        if new_file:
+            f.write(",".join(row.keys()) + "\n")
+        f.write(",".join(f"{v:.10g}" if isinstance(v, float) else str(v) for v in row.values()) + "\n")
+    return row
 
 
 def _maybe_dump_sigma_schedule(args: Namespace, noise_scheduler) -> None:
@@ -1304,6 +1348,9 @@ def train_sana_loop(
             )
 
             ed_optimizer.notify_step()
+
+            if args.param_drift_every and tv.global_step % args.param_drift_every == 0:
+                _record_param_drift(model, tv.global_step, log_writer, logdir)
 
             log_step_opt = args.log_step_optimizer if args.log_step_optimizer is not None else args.log_step
             if (tv.global_step + 1) % log_step_opt == 0:
