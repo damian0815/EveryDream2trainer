@@ -33,6 +33,8 @@ from data.video_train_item import VideoTrainItem
 import random
 from torchvision import transforms
 from plugins.plugins import PluginRunner
+from utils import stage_dump
+from utils.stage_dump import Stage
 
 class EveryDreamBatch(Dataset):
     """
@@ -182,8 +184,16 @@ class EveryDreamBatch(Dataset):
         else:
             if train_item.get("is_video"):
                 frames_np = train_item["image"]
-                frames_pt = torch.from_numpy(frames_np).float() / 127.5 - 1.0
+                frames_pt = torch.from_numpy(frames_np)
+                if frames_pt.dtype == torch.uint8:
+                    frames_pt = frames_pt.float() / 127.5 - 1.0
+                else:
+                    # harness official-parity frames (bd 2up.3): already float32
+                    # [-1,1] in the official op order — re-normalizing would
+                    # re-round and break bit-parity with the official runner.
+                    frames_pt = frames_pt.float()
                 frames_pt = frames_pt.permute(3, 0, 1, 2)
+                stage_dump.dump_stage(frames_pt, Stage.FRAMES_NORMALIZED)
                 example["image"] = frames_pt
             else:
                 example["image"] = self.plugin_runner.run_transform_pil_image(train_item["image"])

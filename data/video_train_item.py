@@ -4,20 +4,63 @@ import math
 import os
 import uuid
 from copy import deepcopy
+from fractions import Fraction
 import av
 import cv2
 
 import numpy as np
 import torch
 
+from utils import stage_dump
+from utils.stage_dump import Stage
+
 _debug_output_path = None
 _debug_counter = itertools.count(1)
 _debug_dumped = False
+
+# Comparison-harness frame-parity mode (bead 2up.3): "official" replaces ED's
+# frame selection + resize with the official Sana pipeline's, so stages 3+ of
+# the 1:1 tensor dump can be compared input-identically. Module state, set once
+# before the dataloader spawns workers (fork inherits it), like stage_dump.
+_harness_frames_mode = "ed"
 
 
 def set_debug_video_path(path: str | None):
     global _debug_output_path
     _debug_output_path = path
+
+
+def set_harness_frames_mode(mode: str):
+    """'ed' (default, shipped behavior) or 'official' (harness parity)."""
+    global _harness_frames_mode
+    if mode not in ("ed", "official"):
+        raise ValueError(f"harness frames mode must be 'ed' or 'official', got {mode!r}")
+    _harness_frames_mode = mode
+
+
+def get_harness_frames_mode() -> str:
+    return _harness_frames_mode
+
+
+def official_resize_crop_to_fill(clip: torch.Tensor, target_h: int, target_w: int) -> torch.Tensor:
+    """Verbatim math of upstream `diffusion/data/transforms.py` `resize_crop_to_fill`
+    (pinned 890e5000, vendored in debug/sana_ref/video_dataset_frames.py): scale by
+    the larger ratio with bilinear interpolate, then edge-aligned crop. clip is
+    float (T,C,H,W)."""
+    h, w = clip.size(-2), clip.size(-1)
+    th, tw = target_h, target_w
+    rh, rw = th / h, tw / w
+    if rh > rw:
+        sh, sw = th, round(w * rh)
+        clip = torch.nn.functional.interpolate(clip, size=(sh, sw), mode="bilinear", align_corners=False)
+        i = 0
+        j = int(round(sw - tw) / 2.0)
+    else:
+        sh, sw = round(h * rw), tw
+        clip = torch.nn.functional.interpolate(clip, size=(sh, sw), mode="bilinear", align_corners=False)
+        i = int(round(sh - th) / 2.0)
+        j = 0
+    return clip[..., i: i + th, j: j + tw]
 
 
 def _maybe_dump_frames(pathname: str, frames: np.ndarray):
@@ -35,6 +78,9 @@ def _maybe_dump_frames(pathname: str, frames: np.ndarray):
     dump_dir = os.path.join(_debug_output_path, f"worker_{worker_id}", f"video_{n:03d}")
     os.makedirs(dump_dir, exist_ok=True)
     import cv2
+    if frames.dtype != np.uint8:
+        # official-parity floats are [-1,1]; SD-path floats are [0,1] via /255 — scale to 0..255
+        frames = np.clip(np.where(frames.min() < 0, (frames + 1.0) * 127.5, frames * 255.0), 0, 255).astype(np.uint8)
     for i in range(frames.shape[0]):
         bgr = cv2.cvtColor(frames[i], cv2.COLOR_RGB2BGR)
         cv2.imwrite(os.path.join(dump_dir, f"frame_{i:05d}.png"), bgr)
@@ -132,6 +178,8 @@ class VideoTrainItem:
 
         Returns array of shape (F, H, W, C), uint8, range [0, 255].
         """
+        if get_harness_frames_mode() == "official":
+            return self._load_frames_official()
         container = av.open(self.pathname, options={
             'fflags': 'ignidx',
             'err_detect': 'ignore_err',
@@ -142,8 +190,25 @@ class VideoTrainItem:
 
         logging.info(f"Loading video frames from {self.pathname} - [{self.start_time}-{self.end_time}] @ {avg_fps} fps")
 
+        # Seek to a keyframe at/before start_time instead of decoding from frame 0,
+        # whose cost grows linearly with start_time (bd EveryDream2trainer-0l6).
+        # The pts < start_time filter below already discards pre-start frames that
+        # a backward keyframe seek decodes, per PyAV's documented seek pattern.
+        # On any seek failure fall back to the original from-start decode.
+        if self.start_time is not None and self.start_time > 0:
+            try:
+                seek_offset = int(Fraction(self.start_time) / Fraction(stream.time_base))
+                container.seek(seek_offset, stream=stream)
+                stream.codec_context.flush_buffers()
+            except Exception as exc:
+                logging.warning(f"Seek to start_time {self.start_time} failed for {self.pathname} "
+                                f"({exc}); decoding from frame 0 instead")
+
         train_duration_seconds = self.train_num_frames / self.train_native_fps
         decode_deadline = (self.start_time or 0.0) + 2 * train_duration_seconds
+        if self.end_time is not None:
+            # Don't decode past the clip's end past the window we could ever sample.
+            decode_deadline = min(decode_deadline, self.end_time + fps_inv)
 
         frames = []
         pts_list = []
@@ -211,6 +276,33 @@ class VideoTrainItem:
         indices_int = np.clip(indices_int, 0, source_video_frame_count - 1)
 
         result = np.stack([frames[i] for i in indices_int], axis=0)
+        stage_dump.dump_stage(result, Stage.FRAMES_PYAV,
+                              extra={"pathname": self.pathname, "start_time": self.start_time,
+                                     "frames_mode": "ed"})
+        return result
+
+    def _load_frames_official(self) -> np.ndarray:
+        """Harness frame-parity path (bead 2up.3): the FIRST train_num_frames
+        consecutive decoded frames from t=0 — matching upstream
+        `read_video_from_path`/`SanaZipDataset.getdata` (imageio-pyav decode,
+        `frame_data[:num_frames]`; no start offset, no linspace, no jitter).
+        Vendored ground truth: debug/sana_ref/video_dataset_frames.py.
+        Returns (F, H, W, C) uint8 [0, 255], same contract as _load_frames."""
+        container = av.open(self.pathname)
+        stream = container.streams.video[0]
+        frames = []
+        for frame in container.decode(stream):
+            frames.append(frame.to_ndarray(format='rgb24'))
+            if len(frames) == self.train_num_frames:
+                break
+        container.close()
+        if len(frames) < self.train_num_frames:
+            raise ValueError(f"Video {self.pathname} has {len(frames)} frames, "
+                             f"need {self.train_num_frames} (official parity)")
+        result = np.stack(frames, axis=0)
+        stage_dump.dump_stage(result, Stage.FRAMES_PYAV,
+                              extra={"pathname": self.pathname, "start_time": None,
+                                     "frames_mode": "official"})
         return result
 
     @staticmethod
@@ -269,6 +361,22 @@ class VideoTrainItem:
         else:
             return frames, (0, 0)
 
+    def _hydrate_frames_official(self, raw_frames: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+        """Harness frame-parity transform (bead 2up.3), mirroring the official
+        `read_video_from_path`/getdata compose (debug/sana_ref/video_dataset_frames.py):
+        uint8 (F,H,W,C) -> (T,C,H,W) float /255 -> resize_crop_to_fill (bilinear,
+        edge crop) -> Normalize((-.5)/.5) -> float32 [-1,1] (F,H,W,C).
+
+        Returns ALREADY-NORMALIZED float32 (same op order as official, so the
+        stage-2 dump is bit-identical to the runner's); EveryDreamBatch's collate
+        skips its `/127.5 - 1.0` re-normalization for non-uint8 frames. Storing
+        the float [0,255] and letting collate renormalize rounds through the
+        /255->*255->/127.5 path twice, and cuDNN TF32 amplifies the 1-ulp input
+        delta to ~7e-3 by stage 3 (measured, bd 2up.3)."""
+        clip = torch.from_numpy(raw_frames).clone().permute(0, 3, 1, 2).float() / 255.0
+        clip = official_resize_crop_to_fill(clip, target_h, target_w)
+        return ((clip - 0.5) / 0.5).permute(0, 2, 3, 1).contiguous().numpy()
+
     def hydrate(self, save=False, crop_jitter=0.02, load_mask=False, invert_mask=False,
                 return_crop_info=False, rng=None):
         import random as _random_module
@@ -279,6 +387,16 @@ class VideoTrainItem:
         frame_h, frame_w = raw_frames.shape[1:3]
         target_w, target_h = self.target_wh
         uncropped_w, uncropped_h = frame_w, frame_h
+
+        if get_harness_frames_mode() == "official":
+            # No crop jitter, no random aspect trim, no cv2 resize, and NO
+            # [0,255] intermediate: frames come back already normalized float32
+            # [-1,1] (see _hydrate_frames_official; collate passes them through).
+            self.frames = self._hydrate_frames_official(raw_frames, target_w, target_h)
+            _maybe_dump_frames(self.pathname, self.frames)
+            if return_crop_info:
+                return self, (0, 0, uncropped_w, uncropped_h)
+            return self
 
         img_jitter = min(
             (frame_w - target_w) / target_w,

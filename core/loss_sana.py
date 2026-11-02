@@ -27,6 +27,9 @@ from typing import Tuple
 import torch
 import torch.nn.functional as F
 
+from utils import stage_dump
+from utils.stage_dump import Stage
+
 
 def _log_tensor_stats(name: str, t: torch.Tensor) -> None:
     """Logs a one-line summary of a tensor's value range; warns on NaN/inf."""
@@ -109,6 +112,7 @@ def compute_sana_loss(
     # TrainFlowMatchEulerDiscreteScheduler.add_noise → scale_noise
     #   z_t = (1 - σ) · z₀  +  σ · ε
     noisy_z = noise_scheduler.add_noise(z, noise, timesteps)
+    stage_dump.dump_stage(noisy_z, Stage.NOISY_LATENTS)
 
     # Probe inputs before entering the transformer
     _log_tensor_stats("z", z)
@@ -124,12 +128,15 @@ def compute_sana_loss(
         ).sample
 
     _log_tensor_stats("model_pred", model_pred)
+    stage_dump.dump_stage(model_pred, Stage.MODEL_PRED)
 
     # Flow-matching velocity target: v = ε − z₀
     target = noise - z
 
     # return full loss
     loss_full = F.mse_loss(model_pred.float(), target.float(), reduction='none')
+    stage_dump.dump_stage(target, Stage.LOSS_TARGET)
+    stage_dump.dump_stage(loss_full, Stage.LOSS_TARGET, sub="loss")
     return loss_full, model_pred, target
 
 

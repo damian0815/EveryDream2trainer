@@ -10,21 +10,62 @@
 > **Library versions read against:** `diffusers` 0.42.1.
 > **Tracked in beads:** `EveryDream2trainer-g12` (root cause: sana video corrupts over time)
 > and `EveryDream2trainer-2up` (build the 1:1 comparison harness).
+> **Verified 2026-11-01 (bd-8r0):** suspects re-assessed against vendored official code in
+> `debug/sana_ref/` (NVlabs/Sana commit `890e5000edb08ffbdaab3e5b0d6fbe25a8b2b3b7`, entry point
+> `train_video_scripts/train_video_ivjoint.py`, config `Sana_2000M_480px_AdamW_fsdp.yaml` =
+> SANA-Video 2B 480p). Verdicts inline below; full evidence in `debug/sana_ref/README.md`
+> (disagreement list D1–D10). Note: the bd-0l6 seek patch later inserted ~16 lines into
+> `data/video_train_item.py` `_load_frames`; line refs into that file below are pre-patch
+> (commit `c5b06ba`) anchors.
 
 ## TL;DR — ranked suspects for "corrupts over time"
 
+> **Harness status (bd 2up.3, 2026-11-02):** the 1:1 stage-dump harness in
+> `utils/stage_dump.py` + `debug/sana_ref/run_official_step.py` +
+> `scripts/sana_stage_diff.py` has now measured every suspect (results table
+> in §1b). Headline: shipped behavior first diverges at the DATA PIPELINE
+> (stage 1, new suspect **D11** frame selection/resize), while with all parity
+> flags on the first true input divergence is **stage 4 — the bf16 latents
+> cast (D3)**, with the D5 text-embed shape gap next. Suspect #5 gained a
+> sibling finding **D4b** (fp32-VAE flag load-rounding, fixed).
+
 1. **Wan VAE latent normalization is missing entirely** (`latents_mean` / `latents_std` never
    applied), and `vae.config.scaling_factor` does not exist on `AutoencoderKLWan`.
+   → **CONFIRMED, and stronger than documented** (D1): official `WanVAE_.encode` normalizes
+   *inside the wrapper* — returns `(mu − mean)/std` with hardcoded 16-channel stats — and uses
+   the deterministic posterior **mode**, never a sample. ED samples *and* skips normalization,
+   so any patch must fix both.
 2. **`flow_shift: 8.0` from the model's scheduler config is silently dropped** — training runs
    at `shift = 1.0`.
+   → **CONFIRMED as a divergence, but corrected** (D2): 8.0 is the HF repo's *DPMS inference*
+   config and 7.0 is Sana's *validation* sampler; the official **training** shift in
+   `train_video_ivjoint` is **3.0** (`scheduler.flow_shift`, applied to the base grid feeding
+   both noising and the model timestep). All sites use the same
+   `σ' = s·σ/(1+(s−1)·σ)` reparameterization — it is a *name* trap (`flow_shift` swallowed by
+   `**kwargs`), not a semantics difference.
 3. **No fp32 master weights.** Transformer params, noise, sigmas and the loss target are all
    bf16; optimizer updates are applied in place to bf16 parameters.
+   → **CONFIRMED** (D3): official = fp32 model build + FSDP `use_orig_params` with fp32
+   reduce/all-gather/optimizer precision, bf16 *compute* only; latents and noise are fp32 and
+   the model timestep is `.long()`-truncated 0…999.
 4. **VAE dtype handling is wrong** — the code documenting "video mode VAE must stay float32"
    has those lines commented out, so the Wan VAE runs in bf16.
+   → **CONFIRMED** (D4): official pins `vae.weight_dtype: float32` in the training config.
 5. **Config files shipped with the video example are broken** — `optimizer-adamw8bit.json` is
    missing from the repo root and `sample_prompts_sanavideo.json` is not valid JSON.
+   → **CONFIRMED as ED-side breakage** (D8): no upstream counterpart; startup `FileNotFoundError`.
 6. **`--video_frames` / `--video_fps` do not reach the dataset** (frame count is hard-coded),
    and `--flip_p` is silently ignored for video.
+   → **PARTIALLY REFUTED as a divergence** (D9): official *also* hard-codes `num_frames: 81`
+   with `resample_fps: false` and fps 16 in the dataset, and the official video transform has
+   **no flip either** — ED's defaults are numerically equivalent and flip parity holds. The
+   motion-score suffix *mechanism/format matches exactly*; only the value source differs
+   (official computes per-sample unimatch flow vs ED's static `--default_motion_score 30`).
+   The real gaps are configurability and item 7 below.
+7. **(missed originally; added from D9) No joint image-video training.** Official video training
+   interleaves an **image batch every `joint_training_interval: 10`-th global step** (second
+   dataloader, image bs=4, video bs=1). ED trains video-only — a real training-distribution gap
+   that is easy to overlook because it is not a code-level dtype/normalization issue.
 
 Sections 1–6 below are the detail behind this list.
 
@@ -111,6 +152,92 @@ Sections 1–6 below are the detail behind this list.
    dtype=bfloat16)` (`core/step.py:109,164,175`), then `sync_ddp_gradients` +
    `ed_optimizer.step_optimizer` (`core/step.py:189-197`).
 
+### 1a. Comparison-harness stage keys (bd 2up.3 — keep this list in sync with `utils/stage_dump.Stage`)
+
+The harness dumps these ten string stage ids as `NN_<stage>[_sub]_KKKK.pt` +
+JSON sidecars (shape/dtype/device/mean/std/min/max/step/extra) under
+`<--debug_dump_dir>/ours`; RNG-neutral, zero cost when the flag is unset:
+
+| stage id | dumped from | subs |
+|---|---|---|
+| `frames_pyav` | `data/video_train_item.py::_load_frames[_official]` (dataloader worker) | — |
+| `frames_normalized` | `data/every_dream.py` collate | — |
+| `vae_encode_raw` | `train_sana.py::_encode_latents` (pre-normalization mu/sample) | — |
+| `latents_scaled` | `train_sana.py::_encode_latents` (post norm/scale, feeds noising) | — |
+| `noise` | `train_sana.py::train_sana_step` (post-Hungarian if enabled) | — |
+| `timesteps_sigma` | `train_sana.py` (drawn t + `get_sigmas_for_timesteps`) | `t`, `sigma` |
+| `noisy_latents` | `core/loss_sana.py::compute_sana_loss` | — |
+| `prompt_embeds` | `train_sana.py` (y + mask; sidecar records `captions`) | `mask` |
+| `model_pred` | `core/loss_sana.py::compute_sana_loss` | — |
+| `loss_target` | `core/loss_sana.py::compute_sana_loss` (target + per-element loss) | `loss` |
+
+Official side: `debug/sana_ref/run_official_step.py` reconstructs the official
+`train_video_ivjoint` per-step inputs from the vendored excerpts and emits the
+identical keys under `<dump-dir>/official`. Comparator: `scripts/sana_stage_diff.py`
+(tolerance policy: 1e-5 same-dtype fp32 / 1e-2 bf16 / exact int; **cross-dtype rows
+are divergent by themselves**, numeric diff still reported; names the first
+divergent stage with candidate explanations from §6/D-rows).
+
+Determinism flags (all default = shipped behavior): `--sana_harness_video_frames
+official` (first-N-consecutive-frame decode + official float fill-crop; ED
+index `i` in `--sana_fixed_timesteps i` maps to official ascending-grid index
+`i+1`), `--sana_harness_noise_seed S` (noise from a dedicated seeded generator
+so the runner's `--noise-seed S` reproduces the draw), plus the 2up.2 flag set
+(`--sana_video_latent_norm wan --sana_flow_shift 3.0 --sana_video_vae_dtype
+fp32 --sana_latent_sample mode --cond_dropout 0 --te_quantization none`).
+
+### 1b. Harness cross-diff results (harness04, 2026-11-02, bd 2up.3)
+
+Setup: ephemeral box (RTX PRO 4500 Blackwell, torch 2.11.0+cu130, diffusers
+0.42.0, system python). One clip (`The color of pomegranates_0168_0001.mp4`,
+992×720), its real tile caption (+` motion score: 1.` suffix from the tile
+json), bucket pinned to 512×768, bs=1, step 0, seed 0; ED fixed-timestep index
+400 ↔ official index 401 (σ′=0.6675915 both sides, verified bit-equal),
+harness noise seed 123. Official side: `debug/sana_ref/run_official_step.py`.
+
+**Shipped behavior vs official — first divergent stage: `frames_pyav`** (max
+|Δ| 251, mean 53.4 — completely different frame windows; D11). Every stage
+downstream diverges in consequence; step-0 loss 0.91 vs official 0.0719.
+
+**Official-matched flags vs official (all 2up.2/2up.3 parity flags on):**
+
+| stage | result | reading |
+|---|---|---|
+| frames_pyav | **bit-identical** | av `container.decode` == imageio-pyav decode |
+| frames_normalized | **bit-identical** | only after two harness fixes: collate must pass already-normalized parity frames through un-re-rounded, AND the runner must compute the resize with `set_num_threads(1)` — torch's CPU bilinear resize shifts results by 1 ulp between 1 and 24 threads, and DataLoader workers pin to 1 |
+| vae_encode_raw | TF32 **on**: maxdiff 7e-3; TF32 **off** (`--sana_harness_no_tf32` + runner `--no-tf32`): maxdiff **4.3e-6** → match | with bit-equal fp32 inputs + fp32 weights this residual is per-process cuDNN algo-selection noise, **not** a pipeline difference. Parity tables must run the no-tf32 pair |
+| latents_scaled | **first true divergence: CROSS-DTYPE bf16 vs fp32** | ED casts latents to `model.dtype` before noising (`_encode_latents`); official feeds fp32 latents (D3). Numeric diff = bf16 rounding only (maxdiff < bf16 ulp) |
+| noise | CROSS-DTYPE bf16 vs fp32; maxdiff = exactly one bf16 ulp (0.0156) | seeded generators (123) produce the same normals; dtype gap is the finding (D3), draws match |
+| timesteps_sigma [sigma] | **match** | shift 3.0 rebuild + ED-index-i ↔ official-index-i+1 parity confirmed empirically; the "endpoint offset" worry (≤1e-3) did not materialize for interior indices |
+| timesteps_sigma [t] | CROSS-DTYPE f32 vs i64, |Δ| = 0.591 | official model timestep is `.long()`-truncated σ′·1000 (667); ED feeds the unrounded float (667.59) — D3/D7 detail now measured |
+| noisy_latents | CROSS-DTYPE bf16 vs fp32 | downstream of the stage-4 cast (D3) |
+| prompt_embeds | **shape mismatch: 237 vs 300 tokens** | D5 exactly as statically read: ED pads longest + lowercases + no select_index; official pads chi(208 tokens)+300−2=506 then keeps BOS + last 299 |
+| model_pred | maxdiff 0.117 mean 0.0109 (bf16/bf16) | conditional on divergent stage 7/8 inputs; ED transformer weights are also bf16-rounded from the F32 port checkpoint (D3) |
+| loss_target / loss | cross-dtype / maxdiff 0.355 | sign convention matches (D10 ✅); upstream dtype+input gaps propagate |
+
+**Conclusion (one sentence):** with every 2up.2/2up.3 parity flag on and the
+data path pinned bit-identical, the first stage where the model inputs
+actually diverge is **stage 4 `latents_scaled`: ED's bf16 cast of latents
+before noising** (official feeds fp32) — i.e. D3 dtype policy, not
+normalization (D1 is fully fixed by `--sana_video_latent_norm wan` +
+`mode`), not the schedule (shift/index parity matches bit-exactly), with the
+text-conditioning **shape** mismatch (D5) the next independent divergence.
+
+**Harness-caused fixes/finding:**
+- **D4b** — `--sana_video_vae_dtype fp32` was broken as shipped in 2up.2:
+  the pipeline loads the F32-stored VAE through `torch_dtype=bfloat16` and an
+  upcast cannot undo that rounding; the flag now re-loads `AutoencoderKLWan`
+  from `subfolder="vae"` in true fp32 (stage-3 maxdiff 0.019 → 0.007; with the
+  no-tf32 pair the remainder drops to 4.3e-6 = pure cuDNN algo noise).
+- Official-parity mode returns already-normalized float frames and collate
+  passes them through (rounding path made stage 2 bit-exact).
+- torch CPU bilinear resize is **thread-count dependent** (1 ulp); runner pins
+  `set_num_threads(1)` to match DataLoader-worker arithmetic.
+- One-step loss magnitude check: shipped 0.91 vs official-matched 0.072 vs
+  official 0.0719 — the 2up.2 flag bundle recovers ~92 % of the objective
+  mismatch on this clip, before any optimizer-side (D3/D8) or text-side (D5)
+  changes.
+
 ---
 
 ## 2. `train_sana_video.json` defaults and how `train_sana.py` consumes them
@@ -184,9 +311,21 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
   `FlowMatchEulerDiscreteScheduler.__init__` (`scheduling_flow_match_euler_discrete.py:92-108`,
   `shift: float = 1.0`). Verified in the repo venv: built scheduler has `shift = 1.0`,
   `use_dynamic_shifting = False`, timesteps linear 1000→1. **Training therefore runs unshifted
-  (shift=1.0), while the model's intended schedule is shifted 8.0.** No resolution-dependent mu
-  shift either (`use_dynamic_shifting` false; dynamic shifting only injected for the *inference*
-  subclass, `core/flow_match_model.py:102-110`).
+  (shift=1.0).** No resolution-dependent mu shift either (`use_dynamic_shifting` false; dynamic
+  shifting only injected for the *inference* subclass, `core/flow_match_model.py:102-110`).
+  - **Verdict (D2, corrected 2026-11-01):** the divergence is real but the target value is
+    **3.0, not 8.0** — official *training* (`Sana_2000M_480px_AdamW_fsdp.yaml`
+    `scheduler.flow_shift: 3.0`) shifts the base grid feeding both `q_sample` and the model
+    timestep (`timestep_map = σ'·1000`); 8.0 is the HF repo's DPMS **inference** config and 7.0
+    Sana's DPMS **validation** sampler. Matching the checkpoint's *training* schedule means
+    `shift=3.0`; `from_config` semantics unchanged (the name `flow_shift` is still swallowed by
+    `**kwargs`). All five "shift" sites verified to implement the same
+    `σ' = s·σ/(1+(s−1)·σ)` reparameterization (`debug/sana_ref/timestep_shift_and_loss.py`).
+- **Density mismatch (D7):** official draws `u = sigmoid(N(0, 1.0))` per bs=1 batch on CPU and
+  `(u·1000).long()` **can hit index 0** (fully clean sample); ED's stratified path uses
+  `sigmoid(randn·1.2)` (α=1.2 ≠ official 1.0, `train_sana_video.json`), clamps to 0…999, and
+  draws/consumes per nibble with an effective-batch buffer. Mild, but a real distribution
+  difference for the comparator (§6 item 16).
 - **Timestep index→sigma lookup inside `scale_noise`** uses `index_for_timestep` exact match and
   `sigmas.to(sample.dtype)` → **σ quantized to bf16**.
 
@@ -199,23 +338,40 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
   (`train_sana.py:139`, `sana_training_model.py:248-249`). int4 quantized in the video json.
 - **Encoding**: `model/sana_text_encoder.py:16-106`:
   - `tokenizer.padding_side = "right"` (`:77`); **`padding="longest"`, `truncation=True`,
-    `max_length=max_sequence_length` (300)** (`:91-98`); prompts **lowercased** (`:89`), matching
-    SANA's expectation.
+    `max_length=max_sequence_length` (300)** (`:91-98`); prompts **lowercased** (`:89`).
+    - **Verdict (D5):** the lowercasing does **not** match the official video path — the pinned
+      commit performs no prompt lowercasing anywhere in `train_video_ivjoint` / the video data
+      layer (image preprocessing lowercases for images only). This invalidates §6 item 21's
+      original "equivalent output" note: ED's `sana_text_encoder.py:89` lowercase is a real
+      divergence (cached embeddings keyed on original case are unaffected, but embed vectors
+      are). Official also keeps the text encoder **bf16 unquantized**; ED's video json sets
+      `te_quantization: int4` — another vector-level difference.
   - `max_sequence_length` default 300 (`train_sana.py:108-109`), stored on model
     (`sana_training_model.py:263`).
   - **No `select_index` crop**: diffusers `SanaVideoPipeline.encode_prompt` pads to `max_length`
-    and re-indexes `prompt_embeds[:, [0] + range(-299,0)]` (`pipeline_sana_video.py:380-390`). For
-    `max_length_all == 300` this is the identity permutation, so behavior matches for non-CHI
-    cases; ED avoids the fixed-300 padding by using "longest".
+    and re-indexes `prompt_embeds[:, [0] + range(-299,0)]` (`pipeline_sana_video.py:380-390`).
+    - **Verdict (D5):** "behavior matches for non-CHI cases" only holds when the actual padded
+      length is exactly 300. Official video training pads with `padding="max_length"` to
+      `num_chi_tokens + 300 − 2` and applies `select_index = [0] + range(−299, 0)` **always** —
+      and CHI **is set** in the official video yaml (ED's `complex_human_instruction` config
+      being dead, §4 below and §6, means ED embeds have neither the CHI prefix rows nor the
+      crop; token-length distributions differ).
   - **`complex_human_instruction`**: supported in code (`sana_text_encoder.py:79-86`, prepends chi
     prompt and budgets `num_chi_tokens + 300 - 2`) but **there is no CLI/JSON arg named
     `complex_human_instruction`** anywhere (not in `train_args.py` or `_add_sana_args`), so
     `getattr(args, "complex_human_instruction", [])` (`sana_training_model.py:264`) is always
-    `[]` → effectively dead unless added via raw namespace.
+    `[]` → effectively dead unless added via raw namespace. Official ships CHI in the video
+    training config (D5) — a gap the comparison harness must treat as a *known* disagreement.
 - **Drop / uncond**: per-sample Bernoulli(`p` from item or `args.cond_dropout`)
   (`train_sana.py:677-683`); replaced with `encode_null_prompt` ("" prompt) embeds, **zero-padded
   on the right to batch length** with mask=False (`train_sana.py:685-693`). Precomputed per step
   (`train_sana.py:519-527`); `cache_path=None` so recomputed every step.
+  - **Verdict (D6):** the *rate* matches (official `class_dropout_prob: 0.1`), but the
+    mechanism and the vector do not: official drops **inside the model**
+    (`CaptionEmbedder.token_drop`) by overwriting the row with a **precomputed `""` embed**
+    (full 300-token padded embed, deliberately **not** `select_index`-cropped) and leaves the
+    attention mask untouched; ED swaps in a per-step re-encoded `""` padded to batch length with
+    `mask=False`. Same p, different null vector and mask semantics.
 - **Batch length handling**: for cache/JIT-embedding path, embeds are trimmed to longest actual
   token then re-padded to batch max (`_trim_to_actual_length` `train_sana.py:76-88`;
   `_pad_to_max_n` `:570-577`).
@@ -247,12 +403,25 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
   `latents_mean|latents_std`: no matches outside `.venv`). So the video path either crashes on
   first VAE encode or — with any local patch that makes it work — trains on **un-normalized
   latents**, a distribution mismatch vs the checkpoint and vs official `train_video_scripts`.
+  - **Verdict (D1, confirmed & sharpened 2026-11-01):** official normalization does **not** live
+    in a diffusers config — `WanVAE_.encode` applies hardcoded 16-channel `mean`/`std` **inside
+    the wrapper** (`debug/sana_ref/vae_wan_encode.py`), returns the posterior **mode**
+    (`reparameterize` is not on the encode path; `log_var` is computed but never sampled), and
+    the official code has no `scaling_factor` concept at all. So an ED patch that only sets
+    `scaling_factor = 1.0` gets both parts wrong: latents stay unnormalized *and* stay a noisy
+    posterior sample. Match requires `(mu − mean)/std` **plus** `--latent_sample mode` semantics
+    (or sampling *then* normalizing, which is still not official).
 - ⚠️ **VAE dtype**: docstring says "video mode… VAE must stay in float32 to avoid NaN errors with
   3D latents" (`sana_training_model.py:229-233`), but the enforcing lines are **commented out**
   (`:239`, `:245-246`: `#dtype_vae = torch.float32 if is_video else torch.bfloat16`). The whole
   pipeline is loaded `torch_dtype=torch.bfloat16` (`:241`) → **Wan VAE runs in bf16**.
+  - **Verdict (D4):** CONFIRMED — official pins `vae.weight_dtype: float32`
+    (`debug/sana_ref/config_sana_video_2b_480p.yaml`) and latents/noise stay fp32 into the
+    transformer (D3).
 - **Stochastic sampling**: `latent_dist.sample()` per step (`train_sana.py:455`) — no `mode()`
-  usage; official Wan pipelines normalize the sampled latents (see above).
+  usage; official Wan pipelines normalize the sampled latents (see above). **Verdict (D1):**
+  official is deterministic **mode**, so ED's per-step posterior noise is an added variance
+  source the checkpoint never saw during training.
 - **No VAE latent caching**: latents are re-encoded every epoch (`train_sana.py:534-538`); the
   quoted official code (`train_sana.py:446-448`) had `vae.if_cache` + `cache_key` — here the
   comment notes the difference. Text embeddings *can* be cached to disk
@@ -276,14 +445,21 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
 
 **Numerical drift / slow-corruption candidates**
 
-4. **`flow_shift 8.0` dropped → training at shift 1.0** (§3) — timesteps/σ distribution differs
-   from the checkpoint's intended schedule.
+4. **`flow_shift` dropped → training at shift 1.0** (§3) — distribution differs from the
+   checkpoint's training schedule. **Verdict (D2): confirmed, corrected value 3.0** (not 8.0 —
+   that is the HF *inference* DPMS config; 7.0 is Sana's DPMS *validation* sampler).
 5. **Everything bf16 with no fp32 master weights**: transformer loaded bf16
    (`sana_training_model.py:241`, and docstring at `:229-230` claims "kept in float32 for
    numerical stability" — contradicted by code). `randn_like(clean_latents)` noise and σ are
    bf16-quantized (`train_sana.py:542`; `scale_noise` casts sigmas to sample dtype).
    `target = noise - z` computed in bf16 (`core/loss_sana.py:129`) before `.float()` in MSE
    (`:132`). EMA shadows bf16 (`train_sana.py:283-287`).
+   **Verdict (D3): CONFIRMED** — official is fp32 params/masters + fp32 latents/noise
+   (`randn_like` on fp32 latents, VAE fp32) + fp32 FSDP collectives/states; also official model
+   timestep is integer-truncated `.long()` 0…999 vs ED's float 1…1000 (`get_shifted_timesteps`).
+   Also (D8) official trains AdamW `lr 5e-5, eps 1e-10, wd 0`, constant + 500 warmup, **grad clip
+   0.1 every synced step**, and **skips EMA under FSDP** — ED's video json has `lr 1e-4`, no clip
+   configured, and maintains bf16 EMA shadows.
 6. **Hardcoded `torch.autocast('cuda', dtype=torch.bfloat16)`** in the loss forward
    (`core/loss_sana.py:118`) regardless of `--amp`/param dtype; second bf16 autocast around
    backward in `core/step.py:109,164,175`.
@@ -334,17 +510,50 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
 21. Caption lowercasing happens at text-encode time (`sana_text_encoder.py:89`), not data time —
     cached embeddings keyed by original-case caption (`train_sana.py:561`) are fine, but note
     official repo lowercases in its own preprocessing; equivalent output.
+    **Verdict (D5): REFUTED for the video path** — the pinned official commit performs **no
+    prompt lowercasing anywhere** in the video training/data path (lowercasing exists only in
+    image-side preprocessing). ED's `:89` lowercase is a real embedding divergence, not an
+    equivalent-output quirk. Combined with `padding="longest"` (vs official `max_length` + CHI
+    budget + `select_index`) and `te_quantization: int4` (vs official bf16 unquantized), §4's
+    embeds sit at a different token-length distribution than official's.
+
+**Additional divergences found during vendored verification (2026-11-01, bd-8r0)**
+
+22. **No joint image-video training** (D9): official interleaves an image batch (bs 4) every
+    `joint_training_interval: 10`-th global step; ED trains video-only. Not a dtype/normalization
+    issue at all — it changes what the LoRA adapter's attn q/k weights are optimized against, and
+    is invisible to the harness's video-only dumps unless the image stream is simulated.
+23. **Null/uncond mechanism differs even at equal p=0.1** (D6): official `token_drop` swaps a
+    precomputed full-300 `""` embed (not `select_index`-cropped) into the row and leaves the
+    mask; ED re-encodes `""` per step, right-pads to batch length and sets `mask=False`. See §4.
+24. **Official captions are sampled 95% external `_Qwen2.5-VL` files / 5% fixed prompt** (D9):
+    ED uses the dataset caption verbatim. Relevant to the pomegranates dataset (gyb): per-tile
+    VLM captions from l87 have no equivalent random-prompt mixing.
+25. **Timestep endpoint coverage** (D7): official `(u·1000).long()` includes index 0 (σ→0, clean
+    sample); ED's `get_shifted_timesteps` indexing yields t ∈ [1, 1000] float and never σ=0.
 
 ---
 
 ## Net 1:1-comparison priorities vs official `train_video_scripts`
 
-- latent normalization (`latents_mean`/`latents_std`) — missing here (§5)
-- flow shift 8.0 vs 1.0 (§3)
-- bf16 master weights / bf16 noise+sigma quantization (§6 item 5)
-- fp32 VAE expectation commented out (§5)
-- frame-count / native-fps handling (16 fps native, 81 frames, 4× temporal snap — consistent
-  between `largest_valid_frame_count` and Wan's `(F-1)/4+1`, but not configurable from args)
+Verified values below come from `debug/sana_ref/` at NVlabs/Sana `890e5000` (D-table there).
 
-These priorities are the input to the comparison-harness work tracked in
-`EveryDream2trainer-2up`.
+- latent normalization (`latents_mean`/`latents_std`) — missing here; official applies it
+  **inside the Wan VAE wrapper** on the posterior **mode** (§5, D1)
+- flow shift: official **training** value is **3.0**, not the HF inference config's 8.0; ED runs
+  1.0 (§3, D2)
+- joint image-video schedule: official trains an image batch every 10th global step; ED does not
+  (§6 item 22, D9)
+- bf16 everything vs official fp32 masters + fp32 latents/noise + integer-truncated model-t
+  (§6 item 5; D3/D7/D8)
+- text-embed distribution: official uses CHI + `padding="max_length"` + `select_index`, no
+  lowercasing, bf16 unquantized Gemma (§4, D5/D6)
+- fp32 VAE expectation commented out (§5, D4)
+- frame-count / native-fps handling (16 fps native, 81 frames, 4× temporal snap — consistent
+  between `largest_valid_frame_count` and Wan's `(F-1)/4+1`, and numerically equal to official's
+  hard-coded config; ED's gap is configurability, not mismatch — §6 items 9/10, D9)
+
+These priorities feed the comparison-harness work tracked in `EveryDream2trainer-2up`; the
+`--sana_video_latent_norm`, `--sana_flow_shift`, `--sana_video_vae_dtype`, `--sana_latent_sample`
+and `--sana_fixed_timesteps` debug flags landed under `2up.2` make several of the first items
+switchable for the 1:1 runs.

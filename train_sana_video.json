@@ -13,7 +13,7 @@
   "lr": 1e-4,
   "max_epochs": 20,
   "save_every": 1000000000,
-  "optimizer_config": "optimizer-adamw8bit.json",
+  "optimizer_config": "optimizer-1e-4.json",
   "unet_freeze_regex": "freeze .*; unfreeze attn[12].to_[qk].*",
   "amp_without_grad_scaler": true,
   "seed": -1,

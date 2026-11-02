@@ -228,22 +228,38 @@ def load_sana_model(args: Namespace) -> SanaTrainingModel:
 
     The transformer is kept in float32 for numerical stability (SANA's linear
     attention is prone to NaN gradients in bf16).  The frozen text encoder and
-    VAE are cast to bfloat16 to save VRAM (except for video mode where the VAE
-    must stay in float32 to avoid NaN errors with 3D latents).
+    VAE are cast to bfloat16 to save VRAM (video mode can opt into a
+    float32 VAE via --sana_video_vae_dtype fp32, matching the official
+    weight_dtype; the shipped default leaves everything bf16).
     """
     from diffusers import SanaPipeline
     from diffusers import SanaVideoPipeline
     from core.flow_match_model import TrainFlowMatchEulerDiscreteScheduler
 
     is_video = getattr(args, 'is_video', False)
-    #dtype_vae = torch.float32 if is_video else torch.bfloat16
 
     pipe = _load_sana_pipeline(args.model_id, dtype=torch.bfloat16, te_quantization=args.te_quantization, is_video=is_video)
 
     if args.te_quantization == 'none':
         pipe.text_encoder.to(dtype=torch.bfloat16)
-    #if not _is_dispatched(pipe.vae):
-    #    pipe.vae.to(dtype=dtype_vae)
+    # Opt-in comparison-harness override (bead 2up.2; precision fix found by
+    # 2up.3 harness). Official video training runs the Wan VAE in float32
+    # (config yaml vae weight_dtype: float32; vendored in
+    # debug/sana_ref/vae_wan_encode.py). Default "bf16" = shipped behavior: the
+    # whole pipeline already loaded bf16, so no cast happens.
+    # NOTE: pipe.vae.to(dtype=fp32) would NOT restore official precision — the
+    # pipeline loaded the (F32-stored) VAE weights through bf16, and an upcast
+    # cannot undo that rounding. Load the VAE afresh in fp32 instead; the port's
+    # stored weights are true F32 (verified on the harness box, bd 2up.3).
+    if is_video and getattr(args, "sana_video_vae_dtype", "bf16") == "fp32":
+        if _is_dispatched(pipe.vae):
+            logging.warning(" * [sana-video] --sana_video_vae_dtype fp32 skipped: VAE is "
+                            "device_map-dispatched (quantized loading); leaving bf16")
+        else:
+            from diffusers import AutoencoderKLWan
+            pipe.vae = AutoencoderKLWan.from_pretrained(
+                args.model_id, subfolder="vae", torch_dtype=torch.float32)
+            logging.info(" * [sana-video] VAE re-loaded in float32 (official weight_dtype)")
 
     for p in pipe.text_encoder.parameters():
         p.requires_grad_(False)
@@ -252,6 +268,15 @@ def load_sana_model(args: Namespace) -> SanaTrainingModel:
 
     # Replace the inference scheduler with the training-aware subclass.
     noise_scheduler = TrainFlowMatchEulerDiscreteScheduler.from_config(pipe.scheduler.config)
+
+    # Opt-in flow shift (bead 2up.2, doc/SANA_VIDEO_DEBUG.md §3): the shipped
+    # scheduler config's flow_shift is dropped by FlowMatchEuler (it trains at
+    # shift=1.0). Default None preserves that; official video training uses 3.0
+    # (debug/sana_ref/timestep_shift_and_loss.py).
+    sana_flow_shift = getattr(args, "sana_flow_shift", None)
+    if sana_flow_shift is not None:
+        noise_scheduler.set_training_shift(sana_flow_shift)
+        logging.info(f" * [sana-video] training flow shift rebuilt to {sana_flow_shift}")
 
     model = SanaTrainingModel(
         transformer=pipe.transformer,

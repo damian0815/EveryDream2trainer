@@ -77,6 +77,28 @@ class TrainFlowMatchEulerDiscreteScheduler(FlowMatchEulerDiscreteScheduler):
         return self.timesteps[min(index, self.timesteps.shape[0]-1)]
 
 
+    def set_training_shift(self, shift: float):
+        """Rebuild the training timestep/sigma grid with a fixed non-dynamic shift.
+
+        Reproduces FlowMatchEulerDiscreteScheduler.__init__'s grid math exactly
+        (linear timesteps 1000->1, sigma = t/N, sigma' = shift*sigma /
+        (1 + (shift-1)*sigma)) but with `shift` applied unconditionally.
+        set_timesteps() cannot substitute: it re-derives its linspace from
+        sigma_min/sigma_max, which __init__ already stored post-shift.
+
+        Used by --sana_flow_shift (opt-in comparison harness; see
+        doc/SANA_VIDEO_DEBUG.md §3 and debug/sana_ref/timestep_shift_and_loss.py).
+        """
+        num_train = self.config.num_train_timesteps
+        t = torch.linspace(1, num_train, num_train, dtype=torch.float32).flip(0)
+        sigma = t / num_train
+        sigmas = shift * sigma / (1 + (shift - 1) * sigma)
+        self.set_shift(shift)
+        self.timesteps = sigmas * num_train
+        self.sigmas = sigmas.to("cpu")  # match __init__: avoid GPU/CPU sync per draw
+        self.sigma_min = self.sigmas[-1].item()
+        self.sigma_max = self.sigmas[0].item()
+
     @property
     def shift(self):
         return super().shift

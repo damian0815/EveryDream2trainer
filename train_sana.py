@@ -45,6 +45,8 @@ from core.semaphore_files import (check_semaphore_file_and_unlink, WANT_SAMPLES_
                                   WANT_SAMPLES_OTHEREMA_SEMAPHORE_FILE)
 from utils.distributed import barrier as dist_barrier
 from utils.model_offload import unload_model_for_pause, reload_model_for_resume
+from utils import stage_dump
+from utils.stage_dump import Stage
 from core.step import (run_accumulation_loop, repeat_with_oom_handling, _dump_memory_snapshot,
                        pause_memory_history, compute_train_process_01)
 from core.step import get_best_match_resolution, choose_effective_batch_size
@@ -129,6 +131,68 @@ def _add_sana_args(parser) -> None:
                         help="Frozen reference for DPO: path to a transformer safetensors file, or 'frozen' "
                              "(snapshot of the model at training start). If unset, the EMA is used.")
 
+    # Comparison-harness overrides for the SANA video corruption investigation
+    # (beads 2up/2up.2). Every flag DEFAULTS to shipped-as-is behavior; set them
+    # to the official-matching values to compare pipelines 1:1.
+    # Ground truth: debug/sana_ref/ (NVlabs/Sana commit 890e5000edb08ffbdaab3e5b0d6fbe25a8b2b3b7).
+    parser.add_argument("--sana_video_latent_norm", type=str, default="none", choices=["none", "wan"],
+                        help="Video-mode VAE latent scaling. 'none' (default, broken-as-shipped): no-op "
+                             "scale 1.0 instead of the AttributeError on AutoencoderKLWan's missing "
+                             "scaling_factor. 'wan': per-channel (z - latents_mean) / latents_std from the "
+                             "Wan VAE config — official normalization (upstream diffusion/model/wan/vae.py "
+                             "WanVAE scale=[mean, 1/std], vendored in debug/sana_ref/vae_wan_encode.py).")
+    parser.add_argument("--sana_flow_shift", type=float, default=None,
+                        help="Rebuild the training timestep/sigma grid with this fixed flow shift. "
+                             "Default None preserves shipped behavior (shift=1.0; the repo-shipped "
+                             "scheduler flow_shift is dropped by FlowMatchEuler, doc/SANA_VIDEO_DEBUG.md "
+                             "§3). Official video TRAINING uses flow_shift 3.0 "
+                             "(configs/sana_video_config/Sana_2000M_480px_AdamW_fsdp.yaml, vendored in "
+                             "debug/sana_ref/timestep_shift_and_loss.py; 8.0 is the HF inference value).")
+    parser.add_argument("--sana_video_vae_dtype", type=str, default="bf16", choices=["bf16", "fp32"],
+                        help="Video-mode VAE dtype. Default 'bf16' is shipped behavior (whole pipeline "
+                             "loads bf16). 'fp32' re-loads the Wan VAE from the model dir in true "
+                             "float32 — a cast of the bf16-loaded weights cannot undo the load-time "
+                             "rounding (bd 2up.3 finding). Official runs the VAE fp32 (config yaml vae "
+                             "weight_dtype: float32, vendored in debug/sana_ref/vae_wan_encode.py).")
+    parser.add_argument("--sana_latent_sample", type=str, default="sample", choices=["sample", "mode"],
+                        help="VAE posterior draw. Default 'sample' is shipped behavior (seeded via "
+                             "--seed). 'mode': deterministic posterior mean, what official training "
+                             "gets — WanVAE.encode returns mu, no sampling "
+                             "(debug/sana_ref/vae_wan_encode.py).")
+    parser.add_argument("--sana_fixed_timesteps", type=str, default=None,
+                        help="Comma-separated timestep indices (0..num_train_timesteps-1) that "
+                             "deterministically replace the stratified/uniform draws, cycling per "
+                             "draw. Harness parity only; official draws random uniform-in-sigma "
+                             "(upstream train_video_scripts/train_video_ivjoint.py train step, "
+                             "vendored in debug/sana_ref/timestep_shift_and_loss.py).")
+    parser.add_argument("--sana_dump_dir", type=str, default=None,
+                        help="Directory for the 1:1 comparison harness's stage dumps "
+                             "(doc/SANA_VIDEO_DEBUG.md §1). When set, the effective post-shift "
+                             "sigma/timestep schedule is saved and logged at startup. Default: off.")
+    parser.add_argument("--debug_dump_dir", type=str, default=None,
+                        help="Comparison-harness 10-stage tensor dumps (bead 2up.3, "
+                             "utils/stage_dump.py): writes <dir>/ours/NN_<stage>[_sub]_KKKK.pt + "
+                             ".json sidecars. Capped at 8 dumps per (stage,sub) — frame tensors are "
+                             "~100MB each. Never touches RNG or training behavior; no-op unset.")
+    parser.add_argument("--sana_harness_video_frames", type=str, default="ed", choices=["ed", "official"],
+                        help="Video frame selection + resize path. Default 'ed' is shipped behavior "
+                             "(1 s offset, linspace resample + time jitter, triangular aspect trim, "
+                             "cv2-uint8 resize). 'official' (harness parity): first N consecutive "
+                             "decoded frames from t=0 + official resize_crop_to_fill on float pixels — "
+                             "upstream diffusion/data/transforms.py read_video_from_path (pinned "
+                             "890e5000), vendored in debug/sana_ref/video_dataset_frames.py.")
+    parser.add_argument("--sana_harness_noise_seed", type=int, default=None,
+                        help="When set (harness only), the training noise draw comes from a fresh "
+                             "torch.Generator seeded with this value instead of the global RNG stream, "
+                             "so the official-side runner (debug/sana_ref/run_official_step.py) can "
+                             "reproduce the SAME draw shape-for-shape. Default None = shipped "
+                             "randn_like on the global stream.")
+    parser.add_argument("--sana_harness_no_tf32", action="store_true",
+                        help="Harness-only: disable TF32 for cudnn convs + cuda matmuls so fp32 "
+                             "stage dumps compare exact pipeline math instead of per-process cuDNN "
+                             "algo-selection variance (bd 2up.3 found ~7e-3 mu diffs from this at "
+                             "identical inputs/weights). Default off = shipped backend flags.")
+
 
 def _setup_sana_args(args: Namespace) -> Namespace:
     """
@@ -166,6 +230,19 @@ def _setup_sana_args(args: Namespace) -> Namespace:
             raise ValueError("Video training requires a single --resolution value")
         if args.resolution_multiplier and len(args.resolution_multiplier) > 1:
             raise ValueError("Video training requires a single resolution_multiplier value")
+
+    # Parse the harness timestep override into an index list once, at setup, so
+    # the hot draw path only consumes it (see _draw_stratified_timesteps).
+    if getattr(args, "sana_fixed_timesteps", None) is not None:
+        try:
+            parsed = [int(tok) for tok in args.sana_fixed_timesteps.split(",") if tok.strip() != ""]
+        except ValueError as exc:
+            raise ValueError(f"--sana_fixed_timesteps must be comma-separated ints, got {args.sana_fixed_timesteps!r}") from exc
+        if not parsed:
+            raise ValueError("--sana_fixed_timesteps is set but contains no indices")
+        if min(parsed) < 0:
+            raise ValueError("--sana_fixed_timesteps indices must be >= 0")
+        args.sana_fixed_timesteps = parsed
 
     # Derive gradient-accumulation multiplier expected by choose_effective_batch_size()
     batch_size = args.batch_size
@@ -418,22 +495,49 @@ def build_sana_data_loader(args: Namespace, seed: int, plugin_runner: PluginRunn
 # VAE encoding helper
 # ---------------------------------------------------------------------------
 
+def _wan_normalize_latents(latents: torch.Tensor, vae_config) -> torch.Tensor:
+    """Per-channel Wan latent normalization: (z - latents_mean) / latents_std.
+
+    Same formula the official WanVAE wrapper applies to the posterior mode
+    (scale=[mean, 1/std]; upstream diffusion/model/wan/vae.py @890e5000, vendored
+    in debug/sana_ref/vae_wan_encode.py) and the inverse of the decode
+    un-normalization in diffusers' SanaVideoPipeline. Latents stay fp32 through
+    the math — the official normalizes inside the fp32 wrapper.
+    """
+    z_dim = vae_config.z_dim
+    mean = torch.tensor(list(vae_config.latents_mean), dtype=torch.float32).view(1, z_dim, 1, 1, 1)
+    std = torch.tensor(list(vae_config.latents_std), dtype=torch.float32).view(1, z_dim, 1, 1, 1)
+    mean = mean.to(latents.device, latents.dtype)
+    std = std.to(latents.device, latents.dtype)
+    return (latents - mean) / std
+
+
 def _encode_latents(
     model: SanaTrainingModel,
     images: torch.Tensor,
     device: torch.device,
-    slice_size: int=None
+    slice_size: int=None,
+    video_latent_norm: str = "none",
+    latent_sample: str = "sample",
 ) -> torch.Tensor:
     """
     Encodes a batch of images via the model's VAE.
-    Returns scaled latents * vae.config.scaling_factor.
+    Image mode: returns latents * vae.config.scaling_factor (unchanged).
+    Video mode (AutoencoderKLWan has no scaling_factor):
+      --sana_video_latent_norm none -> latents as-is (no-op 1.0 scale; the
+        broken-as-shipped distribution, without the AttributeError);
+      wan -> per-channel latents_mean/latents_std normalization (official).
+    --sana_latent_sample mode uses the deterministic posterior mean (official
+    WanVAE.encode returns mu); the shipped default keeps latent_dist.sample().
     AutoencoderDC output has ``.latent``; AutoencoderKL output has ``.sample``.
     Casts images to the VAE's dtype, not the transformer's.
     """
     if slice_size is not None:
         results = []
         for slice_start in range(0, images.shape[0], slice_size):
-            results.append(_encode_latents(model, images[slice_start:slice_start + slice_size], device))
+            results.append(_encode_latents(model, images[slice_start:slice_start + slice_size], device,
+                                           video_latent_norm=video_latent_norm,
+                                           latent_sample=latent_sample))
         return torch.cat(results, dim=0)
 
     """ original: 
@@ -452,8 +556,43 @@ def _encode_latents(
     vae_dtype = next(model.vae.parameters()).dtype
     with torch.no_grad():
         encoded = model.vae.encode(images.to(device, dtype=vae_dtype))
-        latents = encoded.latent if hasattr(encoded, "latent") else encoded.latent_dist.sample()
-    return latents.to(model.dtype) * model.vae.config.scaling_factor
+        if hasattr(encoded, "latent"):
+            latents = encoded.latent
+        elif latent_sample == "mode":
+            latents = encoded.latent_dist.mode()
+        else:
+            latents = encoded.latent_dist.sample()
+    stage_dump.dump_stage(latents, Stage.VAE_ENCODE_RAW, extra={"is_video": bool(model.is_video)})
+    if model.is_video:
+        if video_latent_norm == "wan":
+            latents = _wan_normalize_latents(latents, model.vae.config)
+        out = latents.to(model.dtype)
+        stage_dump.dump_stage(out, Stage.LATENTS_SCALED, extra={"video_latent_norm": video_latent_norm,
+                                                                "latent_sample": latent_sample})
+        return out
+    out = latents.to(model.dtype) * model.vae.config.scaling_factor
+    stage_dump.dump_stage(out, Stage.LATENTS_SCALED)
+    return out
+
+
+def _maybe_dump_sigma_schedule(args: Namespace, noise_scheduler) -> None:
+    """With --sana_dump_dir set, persist + log the effective (post-shift)
+    training sigma/timestep schedule — the schedule stage of the 1:1 comparison
+    harness (doc/SANA_VIDEO_DEBUG.md §1). No-op when the flag is unset."""
+    dump_dir = getattr(args, "sana_dump_dir", None)
+    if not dump_dir:
+        return
+    os.makedirs(dump_dir, exist_ok=True)
+    sigmas = noise_scheduler.sigmas.float()
+    timesteps = noise_scheduler.timesteps.float()
+    out_path = os.path.join(dump_dir, "sigma_schedule.npz")
+    np.savez(out_path, sigmas=sigmas.numpy(), timesteps=timesteps.numpy(),
+             shift=float(noise_scheduler.shift))
+    qs = torch.quantile(sigmas, torch.tensor([0.0, 0.25, 0.5, 0.75, 1.0]))
+    logging.info(
+        f" * [sana dump] sigma schedule (shift={noise_scheduler.shift:.4f}): "
+        f"min={qs[0]:.4f} q25={qs[1]:.4f} med={qs[2]:.4f} q75={qs[3]:.4f} max={qs[4]:.4f} -> {out_path}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -498,6 +637,8 @@ def train_sana_step(
     Handles per-batch SANA training: text encoding, VAE encoding, timestep sampling,
     then delegates nibbling/accumulation/backward/step to run_accumulation_loop().
     """
+    stage_dump.set_current_step(tv.global_step)
+
     # 1. Text-encode the full batch once (encoder is frozen), with OOM retry
     caption_variants = select_caption_variants(
         full_batch["captions"],
@@ -533,13 +674,23 @@ def train_sana_step(
     model.load_vae_to_device(device)
     clean_latents = repeat_with_oom_handling(
         initial_slice_size=tv.forward_slice_size,
-        callback=lambda sz: _encode_latents(model, full_batch["image"], device, slice_size=sz),
+        callback=lambda sz: _encode_latents(model, full_batch["image"], device, slice_size=sz,
+                                            video_latent_norm=args.sana_video_latent_norm,
+                                            latent_sample=args.sana_latent_sample),
         oom_log_info=f"OOM gs:{tv.global_step} SANA VAE encode full batch",
     )
     if args.offload_vae:
         model.load_vae_to_device('cpu')
 
-    noise_full = torch.randn_like(clean_latents)
+    harness_noise_seed = getattr(args, "sana_harness_noise_seed", None)
+    if harness_noise_seed is not None:
+        # Harness parity (bead 2up.3): deterministic draw independent of the
+        # global RNG stream so the official-side runner can reproduce it.
+        _gen = torch.Generator(device=clean_latents.device).manual_seed(int(harness_noise_seed))
+        noise_full = torch.randn(clean_latents.shape, generator=_gen,
+                                 dtype=clean_latents.dtype, device=clean_latents.device)
+    else:
+        noise_full = torch.randn_like(clean_latents)
     if args.noise_hungarian_match:
         perm = do_hungarian_noise_permutation(
             clean_latents, noise_full, args.noise_hungarian_pool_size
@@ -548,6 +699,10 @@ def train_sana_step(
         log_data.extra_data['hungarian_error_sum_raw'] += raw_error
         log_data.extra_data['hungarian_error_sum_opt'] += opt_error
         noise_full = noise_full[perm]
+
+    stage_dump.dump_stage(noise_full, Stage.NOISE,
+                          extra={"hungarian_matched": bool(args.noise_hungarian_match),
+                                 "harness_seed": harness_noise_seed})
 
     full_batch["clean_latents"] = clean_latents
     full_batch["noise"] = noise_full
@@ -692,6 +847,10 @@ def train_sana_step(
             y[cd_mask] = _null_y.expand(n_dropped, -1, -1)
             y_mask[cd_mask] = _null_y_mask.expand(n_dropped, -1)
 
+        stage_dump.dump_stage(y, Stage.PROMPT_EMBEDS,
+                              extra={"captions": [str(c) for c in nibble["captions"][caption_variant]]})
+        stage_dump.dump_stage(y_mask, Stage.PROMPT_EMBEDS, sub="mask")
+
         if args.debug_save_memory_snapshots:
             _dump_memory_snapshot(
                 os.path.join(getattr(args, '_snapshot_dir', '.'), f"gs{tv.global_step:06d}.pickle")
@@ -708,6 +867,9 @@ def train_sana_step(
 
         # 3. Sample stratified flow-matching timesteps for the full batch
         timesteps = _draw_stratified_timesteps(n, tv, model, args, device)
+        stage_dump.dump_stage(timesteps, Stage.TIMESTEPS_SIGMA, sub="t")
+        stage_dump.dump_stage(
+            model.noise_scheduler.get_sigmas_for_timesteps(timesteps.cpu()), Stage.TIMESTEPS_SIGMA, sub="sigma")
 
         # Noise was precomputed once (and optionally Hungarian-matched) at full-batch scope
         noise = nibble["noise"]
@@ -797,7 +959,9 @@ def train_sana_step(
                 z_bad = repeat_with_oom_handling(
                     initial_slice_size=tv.forward_slice_size,
                     callback=lambda sz: _encode_latents(
-                        model, dpo_bad_images[dpo_mask], device, slice_size=sz),
+                        model, dpo_bad_images[dpo_mask], device, slice_size=sz,
+                        video_latent_norm=args.sana_video_latent_norm,
+                        latent_sample=args.sana_latent_sample),
                     oom_log_info=f"OOM gs:{tv.global_step} DPO VAE encode bad",
                 )
                 if args.offload_vae:
@@ -964,6 +1128,18 @@ def _draw_stratified_timesteps(
     TrainFlowMatchEulerDiscreteScheduler.get_shifted_timesteps(), which incorporates
     any configured frequency shift.
     """
+    fixed = getattr(args, "sana_fixed_timesteps", None)
+    if fixed:
+        # Harness parity mode (--sana_fixed_timesteps): deterministic cycling
+        # through an explicit index list, replacing the random draws entirely.
+        cursor = getattr(tv, "_fixed_timestep_cursor", 0)
+        idxs = [fixed[(cursor + i) % len(fixed)] for i in range(batch_size)]
+        tv._fixed_timestep_cursor = cursor + batch_size
+        timestep_indices = torch.tensor(idxs, dtype=torch.long)
+        return TrainFlowMatchEulerDiscreteScheduler.get_shifted_timesteps(
+            timestep_indices, model.noise_scheduler.timesteps
+        ).to(device)
+
     if args.timesteps_multirank_stratified:
         while (
             tv.remaining_stratified_timesteps is None
@@ -1314,6 +1490,23 @@ def main_sana() -> None:
         torch.autograd.set_detect_anomaly(True)
 
     set_seed(args.seed)
+    if getattr(args, "debug_dump_dir", None):
+        # Must run BEFORE the dataloader spawns workers (fork inherits this state).
+        stage_dump.set_dump_dir(os.path.join(args.debug_dump_dir, "ours"))
+
+    if getattr(args, "sana_harness_video_frames", "ed") == "official":
+        # Harness frame parity (bead 2up.3) — must also run before workers spawn
+        # (module state is fork-inherited, same mechanism as stage_dump).
+        from data import video_train_item
+        video_train_item.set_harness_frames_mode("official")
+        logging.info(" * [sana harness] video frames path = OFFICIAL parity "
+                     "(first-N consecutive frames, float bilinear fill-crop)")
+
+    if getattr(args, "sana_harness_no_tf32", False):
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        logging.info(" * [sana harness] TF32 disabled (cudnn convs + cuda matmuls) "
+                     "— pair with run_official_step.py --no-tf32")
 
     print(" Args:")
     pprint.pprint(vars(args))
@@ -1337,6 +1530,7 @@ def main_sana() -> None:
         )
     else:
         model = load_sana_model(args)
+        _maybe_dump_sigma_schedule(args, model.noise_scheduler)
 
         if get_use_ema_decay_training(args):
             _init_sana_ema(model, args, device, log_folder)
