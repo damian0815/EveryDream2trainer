@@ -22,5 +22,9 @@
   "timesteps_multirank_stratified_alpha": 1.2,
   "cond_dropout": 0.1,
   "te_quantization": "int4",
+  "sana_video_latent_norm": "wan",
+  "sana_latent_sample": "mode",
+  "sana_flow_shift": 3.0,
+  "sana_video_vae_dtype": "fp32",
   "sample_prompts": "sample_prompts_sanavideo.json"
 }

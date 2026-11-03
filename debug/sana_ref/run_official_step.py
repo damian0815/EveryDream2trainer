@@ -159,9 +159,160 @@ def official_text_encode(tokenizer, text_encoder, caption, device, dtype,
                                       "num_chi_tokens": num_sys_prompt_tokens}
 
 
+def run_image_mode(args) -> None:
+    '''SANA 1.5 image path (bead g12.9): reconstructs the official
+    train_scripts/train.py per-step inputs for one image and writes the same
+    stage dumps as --debug_dump_dir on the ED side (image mode).'''
+    import yaml
+    from PIL import Image as PILImage
+
+    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    if getattr(args, "no_tf32", False):
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+    torch.set_num_threads(1)
+    set_dump_dir(str(Path(args.dump_dir) / "official"))
+    set_current_step(0)
+
+    # Load image config for chi_prompt / model_max_length.
+    cfg_path = Path(__file__).resolve().parent / "config_sana_image_1_5_1024.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    chi_prompt = cfg["text_encoder"]["chi_prompt"]
+    model_max_length = cfg["text_encoder"]["model_max_length"]
+    flow_shift = float(cfg["scheduler"]["flow_shift"]) if args.flow_shift is None else args.flow_shift
+    if args.flow_shift is not None:
+        flow_shift = args.flow_shift
+
+    target_h, target_w = args.target_h, args.target_w
+
+    # stage 1 (image mode): official default_train transform =
+    # resize_crop_to_fill_image (BICUBIC) + ToTensor + Normalize(0.5).
+    # Mirrors diffusion/data/transforms.py read_image_from_path.
+    def resize_crop_to_fill_image(pil_image, image_size):
+        w, h = pil_image.size
+        th, tw = image_size
+        rh, rw = th / h, tw / w
+        if rh > rw:
+            sh, sw = th, round(w * rh)
+            image = pil_image.resize((sw, sh), PILImage.BICUBIC)
+            i = 0
+            j = int(round((sw - tw) / 2.0))
+        else:
+            sh, sw = round(h * rw), tw
+            image = pil_image.resize((sw, sh), PILImage.BICUBIC)
+            i = int(round((sh - th) / 2.0))
+            j = 0
+        arr = __import__("numpy").array(image)
+        assert i + th <= arr.shape[0] and j + tw <= arr.shape[1]
+        return PILImage.fromarray(arr[i:i + th, j:j + tw])
+
+    pil = PILImage.open(args.image).convert("RGB")
+    pil = resize_crop_to_fill_image(pil, (target_h, target_w))
+    arr = __import__("numpy").array(pil).astype("float32") / 255.0
+    img = torch.from_numpy(arr).permute(2, 0, 1)  # (C,H,W)
+    img = (img - 0.5) / 0.5  # Normalize
+    dump_stage(img, Stage.FRAMES_NORMALIZED, extra={"image_mode": True})
+    # batched (B,C,H,W)
+    image_batch = img.unsqueeze(0).to(device)
+
+    # stage 3 — VAE encode raw (AutoencoderDC deterministic: ae.encode()[0]).
+    from diffusers import AutoencoderDC
+    vae = _fp(AutoencoderDC, args.weights_dir, "vae", torch.float32).to(device).eval()
+    scaling_factor = vae.config.scaling_factor if vae.config.scaling_factor else 0.41407
+    with torch.no_grad():
+        z_raw = vae.encode(image_batch.to(torch.float32))[0]
+    dump_stage(z_raw, Stage.VAE_ENCODE_RAW, extra={"is_video": False, "vae_dtype": "float32"})
+
+    # stage 4 — latents scaled.
+    z0 = z_raw * scaling_factor
+    dump_stage(z0, Stage.LATENTS_SCALED, extra={"image_latent_norm": "dc-ae-scaling", "scaling_factor": float(scaling_factor)})
+
+    # stage 5 — noise.
+    gen = torch.Generator(device=device).manual_seed(args.noise_seed)
+    noise = torch.randn(z0.shape, generator=gen, dtype=torch.float32, device=device)
+    dump_stage(noise, Stage.NOISE, extra={"harness_seed": args.noise_seed})
+
+    # stage 6 — timestep. Use fixed index parity (ours i == official i+1).
+    _, sigmas_shifted, timestep_map = official_sigma_grids(flow_shift)
+    t_idx = args.timestep_index
+    sigma = torch.tensor([float(sigmas_shifted[t_idx])], dtype=torch.float32, device=device)
+    new_ts = torch.tensor([int(timestep_map[t_idx])], dtype=torch.long, device=device)
+    dump_stage(new_ts, Stage.TIMESTEPS_SIGMA, sub="t", extra={"flow_shift": flow_shift, "official_index": t_idx})
+    dump_stage(sigma, Stage.TIMESTEPS_SIGMA, sub="sigma", extra={"flow_shift": flow_shift})
+
+    # stage 7 — q_sample (4D).
+    alphas = torch.tensor([1.0 - float(sigmas_shifted[t_idx])], dtype=torch.float32, device=device)
+    x_t = alphas.view(-1, 1, 1, 1) * z0 + sigma.view(-1, 1, 1, 1) * noise
+    dump_stage(x_t, Stage.NOISY_LATENTS)
+
+    # stage 8 — gemma text encode (CHI + max_length pad + select_index, bf16, no lowercase).
+    from transformers import AutoModel, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(Path(args.weights_dir) / "tokenizer")
+    tok.padding_side = "right"
+    te = _fp(AutoModel, args.weights_dir, "text_encoder", torch.bfloat16).to(device).eval()
+    chi = "\n".join(chi_prompt)
+    caption = args.caption
+    prompt = [chi + caption]
+    num_sys_prompt_tokens = len(tok.encode(chi))
+    max_length_all = num_sys_prompt_tokens + model_max_length - 2
+    txt = tok(prompt, padding="max_length", max_length=max_length_all, truncation=True, return_tensors="pt").to(device)
+    select_index = [0] + list(range(-model_max_length + 1, 0))
+    with torch.no_grad():
+        y = te(txt.input_ids, attention_mask=txt.attention_mask)[0][:, None][:, :, select_index]
+        y_mask = txt.attention_mask[:, None, None][:, :, :, select_index]
+    y = y[:, 0].to(torch.bfloat16)
+    y_mask = y_mask[:, 0, 0]
+    dump_stage(y, Stage.PROMPT_EMBEDS, extra={"captions": [caption], "padding": "max_length", "chi": True, "max_length_all": max_length_all, "num_chi_tokens": num_sys_prompt_tokens})
+    dump_stage(y_mask, Stage.PROMPT_EMBEDS, sub="mask")
+    del te
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    # stage 9 — transformer prediction (fp32 masters + bf16 autocast).
+    from diffusers import SanaTransformer2DModel
+    tf = _fp(SanaTransformer2DModel, args.weights_dir, "transformer", torch.float32).to(device).eval()
+    with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        pred = tf(hidden_states=x_t,
+                  encoder_hidden_states=y.to(torch.float32),
+                  timestep=new_ts.to(torch.float32),
+                  encoder_attention_mask=y_mask.to(torch.long)).sample
+    dump_stage(pred, Stage.MODEL_PRED, extra={"weights": "fp32-autocast-bf16", "timestep": "official-long-trunc"})
+    del tf
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    # stage 10 — target + loss.
+    target = noise - z0
+    loss_full = (target - pred.to(target.dtype)) ** 2
+    dump_stage(target, Stage.LOSS_TARGET)
+    dump_stage(loss_full, Stage.LOSS_TARGET, sub="loss")
+
+    summary = {
+        "image": args.image,
+        "caption": caption,
+        "target_hw": [target_h, target_w],
+        "flow_shift": flow_shift,
+        "timestep_index_official": t_idx,
+        "sigma_shifted": float(sigma[0]),
+        "model_timestep_truncated": int(new_ts[0]),
+        "noise_seed": args.noise_seed,
+        "loss_scalar_mean_flat": float(loss_full.mean()),
+        "mode": "image",
+    }
+    out = Path(args.dump_dir) / "official" / "runner_summary.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    print("official-side image step complete")
+
+    del vae
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Official-side one-step harness run (bead 2up.3)")
-    ap.add_argument("--clip", required=True, help="local mp4 (same file the ED run used)")
+    ap.add_argument("--clip", default=None, help="local mp4 (same file the ED run used) (video mode)")
+    ap.add_argument("--image", default=None, help="local image file (image mode); if set, runs the SANA 1.5 image path instead of video")
     ap.add_argument("--caption", required=True,
                     help="exact caption string the ED run fed the encoder "
                          "(read it from the ED stage-8 sidecar 'extra.captions[0]')")
@@ -182,6 +333,12 @@ def main() -> None:
                          "--sana_harness_no_tf32) to isolate pipeline math from cuDNN "
                          "algo/rounding variance")
     args = ap.parse_args()
+
+    if args.image is not None:
+        run_image_mode(args)
+        return
+    if args.clip is None:
+        ap.error("--clip is required in video mode")
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     if args.no_tf32:

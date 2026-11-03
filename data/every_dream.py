@@ -198,6 +198,7 @@ class EveryDreamBatch(Dataset):
             else:
                 example["image"] = self.plugin_runner.run_transform_pil_image(train_item["image"])
                 example["image"] = image_transforms(example["image"]) # range [-1, 1]
+                stage_dump.dump_stage(example["image"], Stage.FRAMES_NORMALIZED)
         if train_item["mask"] is not None:
             mask_transforms = transforms.Compose(
                 [
