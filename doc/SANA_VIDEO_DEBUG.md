@@ -29,12 +29,27 @@
 > cast (D3)**, with the D5 text-embed shape gap next. Suspect #5 gained a
 > sibling finding **D4b** (fp32-VAE flag load-rounding, fixed).
 
+> **RESOLVED (bd g12 closed 2026-11-03, fix shipped in s78):** the corruption driver is
+> **suspect #1 — the missing Wan per-channel latent normalization** (with #2's dropped
+> training shift as a cluster contributor). Shipping the official parity values as the
+> sana **video** defaults (`--sana_video_latent_norm wan`, `--sana_latent_sample mode`,
+> `--sana_flow_shift 3.0`) is what makes runs stop collapsing; #3 and #4 are refuted as
+> drivers (see §7 for the evidence matrix and the bf16-VAE default decision).
+
 1. **Wan VAE latent normalization is missing entirely** (`latents_mean` / `latents_std` never
    applied), and `vae.config.scaling_factor` does not exist on `AutoencoderKLWan`.
    → **CONFIRMED, and stronger than documented** (D1): official `WanVAE_.encode` normalizes
    *inside the wrapper* — returns `(mu − mean)/std` with hardcoded 16-channel stats — and uses
    the deterministic posterior **mode**, never a sample. ED samples *and* skips normalization,
    so any patch must fix both.
+   → **CONFIRMED AS THE CORRUPTION DRIVER** (bd g12, closed 2026-11-03). Mechanism: training
+   fed raw posterior samples while inference (`SanaVideoPipeline`) starts from unit-variance
+   `randn` and *un-normalizes before decode* (`latents = latents / (1/std) + mean`,
+   `diffusers/pipelines/sana_video/pipeline_sana_video.py:994-1008`). The objective stays
+   self-consistent (so loss / grad norm / param drift all look healthy), but the sampler hands
+   the model latents in a space it never trained in and then multiplies the result out by
+   `std` — hence "loss fine, samples collapse into per-channel mosaic + color banding" from
+   gs199 (g12.1). **Fixed by default in s78** (`wan` + `mode`, video-scoped).
 2. **`flow_shift: 8.0` from the model's scheduler config is silently dropped** — training runs
    at `shift = 1.0`.
    → **CONFIRMED as a divergence, but corrected** (D2): 8.0 is the HF repo's *DPMS inference*
@@ -43,11 +58,20 @@
    both noising and the model timestep). All sites use the same
    `σ' = s·σ/(1+(s−1)·σ)` reparameterization — it is a *name* trap (`flow_shift` swallowed by
    `**kwargs`), not a semantics difference.
+   → **CONFIRMED as a cluster contributor** (bd g12): it was flipped *with* D1 in every clean
+   run (g12.6/g12.8) and never ablated alone, so it ships in the parity bundle rather than being
+   individually proven necessary. **Fixed by default in s78** (3.0, video-gated — image mode
+   keeps the shipped grid; the stable g12.1 image control ran at 1.0).
 3. **No fp32 master weights.** Transformer params, noise, sigmas and the loss target are all
    bf16; optimizer updates are applied in place to bf16 parameters.
    → **CONFIRMED** (D3): official = fp32 model build + FSDP `use_orig_params` with fp32
    reduce/all-gather/optimizer precision, bf16 *compute* only; latents and noise are fp32 and
    the model timestep is `.long()`-truncated 0…999.
+   → **REFUTED as the corruption driver** (bd g12.1/g12.6): the *same* bf16-master pipeline is
+   present in the stable image control and in the clean parity runs, and g12.1's traces show no
+   loss creep, no nonfinite, and smooth sub-0.02 % param drift while the samples collapsed. It is
+   a real precision gap against official (harness stage 4 is the first true input divergence),
+   but it is not what breaks training. Unchanged by design; still open as a fidelity item.
 4. **VAE dtype handling is wrong** — the code documenting "video mode VAE must stay float32"
    has those lines commented out, so the Wan VAE runs in bf16.
    → **CONFIRMED** (D4): official pins `vae.weight_dtype: float32` in the training config.
@@ -58,9 +82,19 @@
    (g12.4's trace overlays g12.1's within noise, proving the skip). `_ensure_video_vae_fp32`
    now rebuilds the VAE undispatched in fp32 on the dispatched VAE's device for any load
    regime, and a non-honorable failure raises instead of leaving bf16 in place.
+   → **REFUTED as driver AND as rescuer** (bd g12.6/g12.8/g12.4r2): g12.6 was clean at **bf16**
+   with the parity flags; g12.8 added a true fp32 VAE and was statistically identical; g12.4 run 2
+   ran **fp32 alone** on the broken pipeline and still collapsed at gs199. fp32 is therefore a
+   correctness/officialness option, not a fix — cost measured at ~0 VRAM (22.6 vs 22.5 GiB).
+   **Decision (2026-11-03): the shipped default stays `bf16`**; `fp32` remains selectable and must
+   keep working (g12.7's raise-instead-of-skip contract and its CPU tests guard that).
 5. **Config files shipped with the video example are broken** — `optimizer-adamw8bit.json` is
    missing from the repo root and `sample_prompts_sanavideo.json` is not valid JSON.
    → **CONFIRMED as ED-side breakage** (D8): no upstream counterpart; startup `FileNotFoundError`.
+   → **FIXED before s78** (already repaired in the repo: `train_sana_video.json` now points at the
+   existing `optimizer-1e-4.json`, and `sample_prompts_sanavideo.json` parses; both are asserted by
+   `test/test_sana_video_compare_flags.py`). Not implicated in the corruption — g12.1 ran the
+   repaired config.
 6. **`--video_frames` / `--video_fps` do not reach the dataset** (frame count is hard-coded),
    and `--flip_p` is silently ignored for video.
    → **PARTIALLY REFUTED as a divergence** (D9): official *also* hard-codes `num_frames: 81`
@@ -69,12 +103,21 @@
    motion-score suffix *mechanism/format matches exactly*; only the value source differs
    (official computes per-sample unimatch flow vs ED's static `--default_motion_score 30`).
    The real gaps are configurability and item 7 below.
+   → **REFUTED as the corruption driver** (bd g12.6/g12.8): the clean parity runs used the shipped
+   `--sana_harness_video_frames ed` path (only norm/mode/shift were flipped), so the frame
+   selection/resize difference from official (harness suspect **D11**, the *first* divergence in
+   the shipped-vs-official cross-diff) is a domain/fidelity gap, not what collapsed training.
+   Configurability (`--video_frames`/`--video_fps` not reaching the dataset) remains open.
 7. **(missed originally; added from D9) No joint image-video training.** Official video training
    interleaves an **image batch every `joint_training_interval: 10`-th global step** (second
    dataloader, image bs=4, video bs=1). ED trains video-only — a real training-distribution gap
    that is easy to overlook because it is not a code-level dtype/normalization issue.
+   → **OPEN / NOT IMPLICATED** (bd g12): the clean parity runs trained video-only, so the missing
+   joint image batch is not required to stop the collapse. Still a real training-distribution gap
+   vs official; not addressed by s78.
 
-Sections 1–6 below are the detail behind this list.
+Sections 1–6 below are the detail behind this list; **§7 records the resolution** (root cause,
+evidence matrix, shipped defaults, and what is still untested).
 
 ---
 
@@ -230,6 +273,14 @@ normalization (D1 is fully fixed by `--sana_video_latent_norm wan` +
 `mode`), not the schedule (shift/index parity matches bit-exactly), with the
 text-conditioning **shape** mismatch (D5) the next independent divergence.
 
+> **Read this conclusion as a precision statement, not a causation statement (bd g12,
+> 2026-11-03).** The harness answers "which stage's tensors differ", and with the data path
+> pinned bit-identical the *first* difference is the stage-4 bf16 cast (D3). Training A/B runs
+> then establish what actually breaks: the D3 cast is present in the stable image control and in
+> the clean parity runs, so it is **not** the corruption driver — the driver is D1 (missing Wan
+> latent normalization, fixed by `wan` + `mode` — exactly what this sentence excluded) with D2 as
+> cluster contributor. See §7.
+
 **Harness-caused fixes/finding:**
 - **D4b** — `--sana_video_vae_dtype fp32` was broken as shipped in 2up.2:
   the pipeline loads the F32-stored VAE through `torch_dtype=bfloat16` and an
@@ -328,6 +379,11 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
     `shift=3.0`; `from_config` semantics unchanged (the name `flow_shift` is still swallowed by
     `**kwargs`). All five "shift" sites verified to implement the same
     `σ' = s·σ/(1+(s−1)·σ)` reparameterization (`debug/sana_ref/timestep_shift_and_loss.py`).
+  - **Verdict (D2, resolution 2026-11-03):** **FIXED by default in s78** — `--sana_flow_shift`
+    resolves to **3.0** in sana VIDEO mode via the `_setup_sana_args` gate (no image-mode change:
+    the stable g12.1 image control trains unshifted, and `load_sana_model` applies the flag without
+    an `is_video` test, which is why the gate lives in arg setup rather than in argparse).
+    Reproduce the old unshifted video grid with `--sana_flow_shift 1.0`.
 - **Density mismatch (D7):** official draws `u = sigmoid(N(0, 1.0))` per bs=1 batch on CPU and
   `(u·1000).long()` **can hit index 0** (fully clean sample); ED's stratified path uses
   `sigmoid(randn·1.2)` (α=1.2 ≠ official 1.0, `train_sana_video.json`), clamps to 0…999, and
@@ -418,6 +474,16 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
     `scaling_factor = 1.0` gets both parts wrong: latents stay unnormalized *and* stay a noisy
     posterior sample. Match requires `(mu − mean)/std` **plus** `--latent_sample mode` semantics
     (or sampling *then* normalizing, which is still not official).
+  - **Verdict (D1, ROOT CAUSE — bd g12 closed 2026-11-03):** the un-normalized posterior sample is
+    what makes sana video training collapse. Training optimizes a self-consistent objective in the
+    raw latent space, so loss/grad/drift traces stay healthy, but `SanaVideoPipeline` samples from
+    unit-variance noise and un-normalizes before decode (`pipeline_sana_video.py:994-1008`, quoted
+    above) — at sampling time the model sees a latent distribution it never trained on, per channel,
+    with both a gain and an offset error. Result: the gs199 mosaic + color-collapse signature of
+    g12.1, and clean gs199 grids in g12.6/g12.8 once `wan` + `mode` were on. **Shipped as the
+    default by s78** (`--sana_video_latent_norm wan`; `mode` applied in video mode by the
+    `_setup_sana_args` gate). Note the harness's stage-4 "first divergence" finding (D3 bf16 cast)
+    is a *precision* result, not this causation result — see §1b caveat and §7.
 - ⚠️ **VAE dtype**: docstring says "video mode… VAE must stay in float32 to avoid NaN errors with
   3D latents" (`sana_training_model.py:229-233`), but the enforcing lines are **commented out**
   (`:239`, `:245-246`: `#dtype_vae = torch.float32 if is_video else torch.bfloat16`). The whole
@@ -425,10 +491,15 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
   - **Verdict (D4):** CONFIRMED — official pins `vae.weight_dtype: float32`
     (`debug/sana_ref/config_sana_video_2b_480p.yaml`) and latents/noise stay fp32 into the
     transformer (D3).
+  - **Verdict (D4, refuted as driver — bd g12.6/g12.8/g12.4r2):** a bf16 VAE does not cause the
+    collapse and an fp32 VAE does not prevent it. **Default stays `bf16`** (user decision
+    2026-11-03); `--sana_video_vae_dtype fp32` remains selectable and is guaranteed loud
+    (`_ensure_video_vae_fp32`, g12.7).
 - **Stochastic sampling**: `latent_dist.sample()` per step (`train_sana.py:455`) — no `mode()`
   usage; official Wan pipelines normalize the sampled latents (see above). **Verdict (D1):**
   official is deterministic **mode**, so ED's per-step posterior noise is an added variance
-  source the checkpoint never saw during training.
+  source the checkpoint never saw during training. Now the video default (`mode`, gated in
+  `_setup_sana_args`; `sample` remains the image behavior).
 - **No VAE latent caching**: latents are re-encoded every epoch (`train_sana.py:534-538`); the
   quoted official code (`train_sana.py:446-448`) had `vae.if_cache` + `cache_key` — here the
   comment notes the difference. Text embeddings *can* be cached to disk
@@ -446,15 +517,26 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
 1. `train_sana.py:456` — `vae.config.scaling_factor` `AttributeError` for `AutoencoderKLWan`
    (verified). Video encode cannot run unpatched; and even patched to 1.0, missing
    `latents_mean`/`latents_std` normalization corrupts the target distribution (§5).
+   → **CONFIRMED AS THE CORRUPTION DRIVER** (bd g12) and **FIXED by default in s78** (`wan`
+   normalization; the `scaling_factor` AttributeError path was replaced by the explicit
+   `video_latent_norm` branch long before this — see §5/§7).
 2. `train_sana_video.json:16` → `optimizer-adamw8bit.json` **missing** from repo root →
    `FileNotFoundError` at `train_sana.py:1390-1394`.
+   → **FIXED (pre-s78)**: the config now points at `optimizer-1e-4.json`, which exists; asserted by
+   `test/test_sana_video_compare_flags.py::test_video_config_optimizer_file_exists`. Not a
+   corruption driver (g12.1 ran the repaired config and still collapsed).
 3. `sample_prompts_sanavideo.json` — invalid JSON (`"prompt": ,`), parse error verified.
+   → **FIXED (pre-s78)**: parses; asserted by
+   `test/test_sana_video_compare_flags.py::test_sample_prompts_sanavideo_is_valid_json`.
 
 **Numerical drift / slow-corruption candidates**
 
 4. **`flow_shift` dropped → training at shift 1.0** (§3) — distribution differs from the
    checkpoint's training schedule. **Verdict (D2): confirmed, corrected value 3.0** (not 8.0 —
    that is the HF *inference* DPMS config; 7.0 is Sana's DPMS *validation* sampler).
+   → **CONFIRMED cluster contributor, FIXED by default in s78** (3.0 in video mode via the
+   `_setup_sana_args` gate; image mode unchanged). Never ablated on its own, so it ships with D1
+   rather than being individually proven necessary (bd g12.6 flipped D1+D2 together).
 5. **Everything bf16 with no fp32 master weights**: transformer loaded bf16
    (`sana_training_model.py:241`, and docstring at `:229-230` claims "kept in float32 for
    numerical stability" — contradicted by code). `randn_like(clean_latents)` noise and σ are
@@ -467,6 +549,10 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
    Also (D8) official trains AdamW `lr 5e-5, eps 1e-10, wd 0`, constant + 500 warmup, **grad clip
    0.1 every synced step**, and **skips EMA under FSDP** — ED's video json has `lr 1e-4`, no clip
    configured, and maintains bf16 EMA shadows.
+   → **REFUTED as the corruption driver** (bd g12.1/g12.6): the identical bf16-master pipeline is
+   in the stable image control (g12.1) and in the clean parity runs, with no loss creep and
+   nonfinite = 0 throughout the collapse. Stays open as a fidelity/quality gap vs official
+   (fp32 masters + grad clip 0.1), not as a stability bug.
 6. **Hardcoded `torch.autocast('cuda', dtype=torch.bfloat16)`** in the loss forward
    (`core/loss_sana.py:118`) regardless of `--amp`/param dtype; second bf16 autocast around
    backward in `core/step.py:109,164,175`.
@@ -546,21 +632,80 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
 Verified values below come from `debug/sana_ref/` at NVlabs/Sana `890e5000` (D-table there).
 
 - latent normalization (`latents_mean`/`latents_std`) — missing here; official applies it
-  **inside the Wan VAE wrapper** on the posterior **mode** (§5, D1)
+  **inside the Wan VAE wrapper** on the posterior **mode** (§5, D1) → **SHIPPED AS DEFAULT (s78)**;
+  this was the corruption driver
 - flow shift: official **training** value is **3.0**, not the HF inference config's 8.0; ED runs
-  1.0 (§3, D2)
+  1.0 (§3, D2) → **SHIPPED AS DEFAULT (s78)** for video mode
 - joint image-video schedule: official trains an image batch every 10th global step; ED does not
-  (§6 item 22, D9)
+  (§6 item 22, D9) → **OPEN** (not implicated in the collapse — g12.6/g12.8 trained video-only)
 - bf16 everything vs official fp32 masters + fp32 latents/noise + integer-truncated model-t
-  (§6 item 5; D3/D7/D8)
+  (§6 item 5; D3/D7/D8) → **OPEN** fidelity gap; **REFUTED as the corruption driver** (g12.1/g12.6)
 - text-embed distribution: official uses CHI + `padding="max_length"` + `select_index`, no
-  lowercasing, bf16 unquantized Gemma (§4, D5/D6)
-- fp32 VAE expectation commented out (§5, D4)
+  lowercasing, bf16 unquantized Gemma (§4, D5/D6) → **OPEN** (D5 refuted for the *video* path's
+  collapse; still a conditioning-distribution gap)
+- fp32 VAE expectation commented out (§5, D4) → **OPEN by decision**: `bf16` stays the shipped
+  default, `fp32` selectable and guaranteed loud (g12.7); **REFUTED as driver and as rescuer**
+  (g12.6/g12.8/g12.4r2)
 - frame-count / native-fps handling (16 fps native, 81 frames, 4× temporal snap — consistent
   between `largest_valid_frame_count` and Wan's `(F-1)/4+1`, and numerically equal to official's
-  hard-coded config; ED's gap is configurability, not mismatch — §6 items 9/10, D9)
+  hard-coded config; ED's gap is configurability, not mismatch — §6 items 9/10, D9) →
+  **OPEN** (configurability only; **REFUTED as driver**, g12.6 ran the shipped `ed` frame path)
 
 These priorities feed the comparison-harness work tracked in `EveryDream2trainer-2up`; the
 `--sana_video_latent_norm`, `--sana_flow_shift`, `--sana_video_vae_dtype`, `--sana_latent_sample`
 and `--sana_fixed_timesteps` debug flags landed under `2up.2` make several of the first items
 switchable for the 1:1 runs.
+
+---
+
+## 7. Resolution — root cause and shipped defaults (bd g12 closed 2026-11-03; fix implemented
+under s78, 2026-11-04)
+
+**Root cause.** SANA video training fed the transformer **un-normalized posterior samples**:
+`_encode_latents` used `latent_dist.sample()` and, because `AutoencoderKLWan` has no
+`scaling_factor`, shipped with no per-channel normalization at all (D1). The objective stayed
+self-consistent — that is why loss, grad norms and param-drift traces looked healthy while the
+samples collapsed (g12.1: clean to gs99, first mosaic/color damage at gs199, catastrophic by
+gs299). Sampling, however, is not self-consistent with that space: `SanaVideoPipeline` starts from
+unit-variance `randn` and un-normalizes before VAE decode
+(`latents = latents / (1/std) + mean`, `pipeline_sana_video.py:994-1008`). The model is therefore
+handed latents in the distribution it never trained in, with a per-channel gain and offset error —
+which is exactly a per-channel colored mosaic, not Gaussian noise. The dropped training shift
+(D2, 3.0 → ran at 1.0) is a cluster contributor in the same latent/schedule stage.
+
+**Evidence matrix.**
+
+| run | flags | VAE | outcome |
+|---|---|---|---|
+| g12.1 | shipped (none/sample/1.0) | bf16 | collapses gs199-299; loss 0.968 mean; drift +0.02 %; nonfinite 0 |
+| g12.6 | `wan` + `mode` + `3.0` (+cd 0, te none) | bf16 | **clean at gs199**; loss 0.110; grad norms 26x smaller; churn ~45x less |
+| g12.8 | g12.6 + true fp32 VAE | fp32 | statistically identical to g12.6 (fp32 adds nothing to stability) |
+| g12.4r2 | shipped + true fp32 VAE only | fp32 | **still collapses at gs199** (fp32 cannot rescue D1) |
+| g12.1 image control | shipped image path | n/a | stable (D3/shared mechanisms refuted by exclusion) |
+
+**Shipped defaults after s78** (sana **video** mode only):
+
+| flag | old default | new effective default | how |
+|---|---|---|---|
+| `--sana_video_latent_norm` | `none` | **`wan`** | flipped in argparse (only consumer is inside `if model.is_video`) |
+| `--sana_latent_sample` | `sample` | **`mode`** in video, `sample` in image | `None` sentinel + `_setup_sana_args` gate |
+| `--sana_flow_shift` | `None` (→ 1.0) | **`3.0`** in video, `None` in image | `None` sentinel + `_setup_sana_args` gate |
+| `--sana_video_vae_dtype` | `bf16` | **`bf16`** (unchanged by decision) | `fp32` stays selectable; `_ensure_video_vae_fp32` raises rather than silently degrading (g12.7) |
+
+`train_sana_video.json` carries no `sana_*` pins, so a flagless shipped run exercises the defaults.
+To reproduce the pre-fix pipeline: `--sana_video_latent_norm none --sana_latent_sample sample
+--sana_flow_shift 1.0`.
+
+**Why image mode is untouched.** Both gated flags have image-mode consumers — `latent_sample` is
+read before the `is_video` branch in `_encode_latents`, and `set_training_shift` is applied
+unconditionally in `load_sana_model` — so the values are resolved in `_setup_sana_args`, where
+`args.is_video` is known. Image behavior stays bit-identical to the proven-stable control.
+
+**Still untested (deliberate).** The clean runs (g12.6/g12.8) used a lab regime
+(`--te_quantization none --cond_dropout 0`) over 200 steps. The shipped production regime
+(`te int4`, `cond_dropout 0.1`, bs2/obs2/fwd1/bwd2) beyond ~200 steps at the new defaults has not
+been run; the user accepted g12.6/g12.8 as the demonstration on 2026-11-03, and the long-horizon
+confirmation is tracked as **`EveryDream2trainer-9ue`** (discovered from `s78`, P3, not a gate on
+the fix). D3 (fp32 masters/latents), D5/D6 (text conditioning), D7/D8 (density, optimizer policy)
+and the missing joint image-video batch remain open fidelity gaps, none of them implicated in the
+collapse.

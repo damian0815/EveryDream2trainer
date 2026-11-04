@@ -132,33 +132,60 @@ def _add_sana_args(parser) -> None:
                              "(snapshot of the model at training start). If unset, the EMA is used.")
 
     # Comparison-harness overrides for the SANA video corruption investigation
-    # (beads 2up/2up.2). Every flag DEFAULTS to shipped-as-is behavior; set them
-    # to the official-matching values to compare pipelines 1:1.
+    # (beads 2up/2up.2), now carrying the s78 FIX.
+    #
+    # THREE of these default to the official-matching values in SANA VIDEO mode,
+    # because the shipped (un-normalized / posterior-sample / shift-1.0) latent path is
+    # the confirmed cause of sana video training corrupting over time (bd g12, evidence
+    # chain g12.1/g12.4r2/g12.6/g12.8):
+    #   --sana_video_latent_norm wan   (flipped outright: its consumer is video-only)
+    #   --sana_latent_sample     mode  (video mode only — see _setup_sana_args gate)
+    #   --sana_flow_shift        3.0   (video mode only — see _setup_sana_args gate)
+    # The last two keep None as an argparse sentinel so IMAGE mode is untouched: both
+    # flags also have image-mode consumers (train_sana.py _encode_latents, model/
+    # sana_training_model.py set_training_shift) and image training is proven stable at
+    # shipped behavior (bd g12.1 image control).
+    # To reproduce the pre-fix (broken-as-shipped) VIDEO pipeline for the investigation
+    # runs, pass explicitly:
+    #   --sana_video_latent_norm none --sana_latent_sample sample --sana_flow_shift 1.0
     # Ground truth: debug/sana_ref/ (NVlabs/Sana commit 890e5000edb08ffbdaab3e5b0d6fbe25a8b2b3b7).
-    parser.add_argument("--sana_video_latent_norm", type=str, default="none", choices=["none", "wan"],
-                        help="Video-mode VAE latent scaling. 'none' (default, broken-as-shipped): no-op "
-                             "scale 1.0 instead of the AttributeError on AutoencoderKLWan's missing "
-                             "scaling_factor. 'wan': per-channel (z - latents_mean) / latents_std from the "
-                             "Wan VAE config — official normalization (upstream diffusion/model/wan/vae.py "
-                             "WanVAE scale=[mean, 1/std], vendored in debug/sana_ref/vae_wan_encode.py).")
+    parser.add_argument("--sana_video_latent_norm", type=str, default="wan", choices=["none", "wan"],
+                        help="Video-mode VAE latent scaling. 'wan' (default, official): per-channel "
+                             "(z - latents_mean) / latents_std from the Wan VAE config (upstream "
+                             "diffusion/model/wan/vae.py WanVAE scale=[mean, 1/std], vendored in "
+                             "debug/sana_ref/vae_wan_encode.py). Applies to video mode only — the "
+                             "consumer sits inside 'if model.is_video'. 'none' is the legacy "
+                             "broken-as-shipped no-op scale 1.0 (the AttributeError path on "
+                             "AutoencoderKLWan's missing scaling_factor); kept selectable to "
+                             "reproduce bd g12.1/g12.4.")
     parser.add_argument("--sana_flow_shift", type=float, default=None,
                         help="Rebuild the training timestep/sigma grid with this fixed flow shift. "
-                             "Default None preserves shipped behavior (shift=1.0; the repo-shipped "
-                             "scheduler flow_shift is dropped by FlowMatchEuler, doc/SANA_VIDEO_DEBUG.md "
-                             "§3). Official video TRAINING uses flow_shift 3.0 "
-                             "(configs/sana_video_config/Sana_2000M_480px_AdamW_fsdp.yaml, vendored in "
-                             "debug/sana_ref/timestep_shift_and_loss.py; 8.0 is the HF inference value).")
+                             "Default None resolves to 3.0 in VIDEO mode (official video TRAINING "
+                             "value — configs/sana_video_config/Sana_2000M_480px_AdamW_fsdp.yaml, "
+                             "vendored in debug/sana_ref/timestep_shift_and_loss.py; 8.0 is the HF "
+                             "inference value) and to shipped behavior in IMAGE mode (no rebuild, so "
+                             "shift=1.0 because FlowMatchEuler drops the repo-shipped scheduler "
+                             "flow_shift — doc/SANA_VIDEO_DEBUG.md §3). Pass --sana_flow_shift 1.0 to "
+                             "reproduce the pre-fix video grid, or any value to override both modes.")
     parser.add_argument("--sana_video_vae_dtype", type=str, default="bf16", choices=["bf16", "fp32"],
-                        help="Video-mode VAE dtype. Default 'bf16' is shipped behavior (whole pipeline "
-                             "loads bf16). 'fp32' re-loads the Wan VAE from the model dir in true "
-                             "float32 — a cast of the bf16-loaded weights cannot undo the load-time "
-                             "rounding (bd 2up.3 finding). Official runs the VAE fp32 (config yaml vae "
-                             "weight_dtype: float32, vendored in debug/sana_ref/vae_wan_encode.py).")
-    parser.add_argument("--sana_latent_sample", type=str, default="sample", choices=["sample", "mode"],
-                        help="VAE posterior draw. Default 'sample' is shipped behavior (seeded via "
-                             "--seed). 'mode': deterministic posterior mean, what official training "
-                             "gets — WanVAE.encode returns mu, no sampling "
-                             "(debug/sana_ref/vae_wan_encode.py).")
+                        help="Video-mode VAE dtype. Default 'bf16' (whole pipeline loads bf16) is the "
+                             "shipped behavior and STAYS the default: the bf16 VAE is not the "
+                             "corruption driver — g12.6 was clean at bf16 with the parity flags, "
+                             "g12.4r2 corrupts with fp32 alone, g12.8 is statistically identical with "
+                             "fp32 added. 'fp32' remains selectable for official correctness (config "
+                             "yaml vae weight_dtype: float32) and re-loads AutoencoderKLWan from the "
+                             "model dir in true float32, because a cast of the bf16-loaded weights "
+                             "cannot undo the load-time rounding (bd 2up.3/D4b). It is guaranteed "
+                             "loud: _ensure_video_vae_fp32 raises instead of silently leaving a bf16 "
+                             "VAE in place (bd g12.7).")
+    parser.add_argument("--sana_latent_sample", type=str, default=None, choices=["sample", "mode"],
+                        help="VAE posterior draw. Default None resolves to 'mode' in VIDEO mode and "
+                             "'sample' in IMAGE mode (see the _setup_sana_args gate). 'mode' is the "
+                             "deterministic posterior mean that official training gets — WanVAE.encode "
+                             "returns mu and never samples (debug/sana_ref/vae_wan_encode.py); 'sample' "
+                             "is shipped behavior (seeded via --seed). Kept image-safe because this flag "
+                             "is consumed before the is_video branch in _encode_latents. Pass either "
+                             "value explicitly to override.")
     parser.add_argument("--sana_fixed_timesteps", type=str, default=None,
                         help="Comma-separated timestep indices (0..num_train_timesteps-1) that "
                              "deterministically replace the stratified/uniform draws, cycling per "
@@ -210,6 +237,23 @@ def _setup_sana_args(args: Namespace) -> Namespace:
     # --model_id is required; may come from CLI or from --config JSON
     if not getattr(args, 'model_id', None):
         raise ValueError("--model_id is required (pass on CLI or via --config JSON)")
+
+    # s78 FIX: resolve the two video-parity defaults that are gated on the mode, so a
+    # flagless sana VIDEO run trains on official latents (bd g12 root cause) while a
+    # flagless sana IMAGE run stays bit-identical to the proven-stable shipped behavior
+    # (bd g12.1 image control). Gating happens here rather than in argparse because both
+    # flags also have image-mode consumers: --sana_latent_sample is read before the
+    # is_video branch in _encode_latents, and --sana_flow_shift is applied unconditionally
+    # in model/sana_training_model.py::load_sana_model. --sana_video_latent_norm needs no
+    # gate: its only consumer is inside the is_video branch, so it flipped outright.
+    # Runs may still pin any of these explicitly (CLI or JSON config) to override.
+    if getattr(args, 'is_video', False):
+        if args.sana_latent_sample is None:
+            args.sana_latent_sample = "mode"
+        if args.sana_flow_shift is None:
+            args.sana_flow_shift = 3.0
+    elif args.sana_latent_sample is None:
+        args.sana_latent_sample = "sample"
 
     # Map the shared --resume_ckpt to SANA's resume_from when the user passes
     # it via a JSON config (resume_ckpt is what EveryDreamOptimizer.load() uses)
@@ -529,11 +573,16 @@ def _encode_latents(
     Encodes a batch of images via the model's VAE.
     Image mode: returns latents * vae.config.scaling_factor (unchanged).
     Video mode (AutoencoderKLWan has no scaling_factor):
-      --sana_video_latent_norm none -> latents as-is (no-op 1.0 scale; the
-        broken-as-shipped distribution, without the AttributeError);
-      wan -> per-channel latents_mean/latents_std normalization (official).
-    --sana_latent_sample mode uses the deterministic posterior mean (official
-    WanVAE.encode returns mu); the shipped default keeps latent_dist.sample().
+      --sana_video_latent_norm wan (default, official) -> per-channel
+        latents_mean/latents_std normalization;
+      'none' -> latents as-is (no-op 1.0 scale, the pre-fix broken-as-shipped
+        distribution, kept selectable for bd g12.1/g12.4 repro).
+    --sana_latent_sample mode (video default) uses the deterministic posterior mean
+    (official WanVAE.encode returns mu); 'sample' is the image-mode default and the
+    pre-fix video behavior.
+    NOTE: the keyword defaults below are the PRE-FIX shipped values on purpose — they
+    only apply if a caller omits them. Real call sites pass the resolved args.* values
+    (see _setup_sana_args, which applies the s78 video/image gate).
     AutoencoderDC output has ``.latent``; AutoencoderKL output has ``.sample``.
     Casts images to the VAE's dtype, not the transformer's.
     """

@@ -1,12 +1,13 @@
-"""Unit tests for the SANA video comparison-harness flags (bead 2up.2).
+"""Unit tests for the SANA video comparison-harness flags (bead 2up.2) and the
+s78 fix that shipped three of them as sana VIDEO defaults (bead g12 root cause).
 
 Covers: --sana_video_latent_norm, --sana_flow_shift, --sana_video_vae_dtype,
---sana_latent_sample, --sana_fixed_timesteps, --sana_dump_dir, and the two
-shipped-JSON repairs (train_sana_video.json optimizer path,
+--sana_latent_sample, --sana_fixed_timesteps, --sana_dump_dir, the is_video default
+gate, and the two shipped-JSON repairs (train_sana_video.json optimizer path,
 sample_prompts_sanavideo.json validity). No GPU required.
 
 Official semantics: debug/sana_ref/ (NVlabs/Sana @890e5000) and
-doc/SANA_VIDEO_DEBUG.md.
+doc/SANA_VIDEO_DEBUG.md (resolution in §7).
 """
 import json
 import os
@@ -73,19 +74,50 @@ def _parse_sana(argv):
 
 
 class TestComparisonArgDefaults(unittest.TestCase):
-    """Every flag must default to shipped (broken-as-shipped) behavior."""
+    """s78: sana VIDEO defaults are the official-parity values that stop the corruption
+    (bd g12 root cause), while sana IMAGE defaults stay at shipped behavior — the image
+    path is the proven-stable control (bd g12.1) and two of the three parity flags have
+    image-mode consumers, so they resolve through the is_video gate in _setup_sana_args."""
 
-    def test_defaults_reproduce_shipped_behavior(self):
+    def test_video_defaults_are_official_parity(self):
+        args = _parse_sana(["--model_id", VIDEO_MODEL_ID, "--is_video"])
+        self.assertEqual(args.sana_video_latent_norm, "wan")   # flipped outright (video-only consumer)
+        self.assertEqual(args.sana_latent_sample, "mode")      # gated on is_video
+        self.assertEqual(args.sana_flow_shift, 3.0)            # gated on is_video
+        self.assertEqual(args.sana_video_vae_dtype, "bf16")    # D4 refuted: bf16 stays the default
+
+    def test_image_defaults_reproduce_shipped_behavior(self):
         args = _parse_sana(["--model_id", VIDEO_MODEL_ID])
-        self.assertEqual(args.sana_video_latent_norm, "none")
-        self.assertIsNone(args.sana_flow_shift)
-        self.assertEqual(args.sana_video_vae_dtype, "bf16")
         self.assertEqual(args.sana_latent_sample, "sample")
-        self.assertIsNone(args.sana_fixed_timesteps)
-        self.assertIsNone(args.sana_dump_dir)
-        self.assertEqual(args.sana_harness_video_frames, "ed")
-        self.assertIsNone(args.sana_harness_noise_seed)
-        self.assertFalse(args.sana_harness_no_tf32)
+        self.assertIsNone(args.sana_flow_shift)                # no grid rebuild in image mode
+        self.assertEqual(args.sana_video_vae_dtype, "bf16")
+
+    def test_pre_fix_video_pipeline_stays_selectable(self):
+        """Repro bundle for the g12.1/g12.4 investigation runs."""
+        args = _parse_sana(["--model_id", VIDEO_MODEL_ID, "--is_video",
+                            "--sana_video_latent_norm", "none",
+                            "--sana_latent_sample", "sample",
+                            "--sana_flow_shift", "1.0"])
+        self.assertEqual(args.sana_video_latent_norm, "none")
+        self.assertEqual(args.sana_latent_sample, "sample")
+        self.assertEqual(args.sana_flow_shift, 1.0)
+
+    def test_image_mode_can_still_opt_into_parity(self):
+        args = _parse_sana(["--model_id", VIDEO_MODEL_ID,
+                            "--sana_latent_sample", "mode", "--sana_flow_shift", "3.0"])
+        self.assertEqual(args.sana_latent_sample, "mode")
+        self.assertEqual(args.sana_flow_shift, 3.0)
+
+    def test_pure_harness_flags_stay_off_by_default(self):
+        """Everything that is comparison-only (no fix semantics) must stay unshipped."""
+        for argv in (["--model_id", VIDEO_MODEL_ID], ["--model_id", VIDEO_MODEL_ID, "--is_video"]):
+            args = _parse_sana(argv)
+            self.assertIsNone(args.sana_fixed_timesteps)
+            self.assertIsNone(args.sana_dump_dir)
+            self.assertEqual(args.sana_harness_video_frames, "ed")
+            self.assertIsNone(args.sana_harness_noise_seed)
+            self.assertFalse(args.sana_harness_no_tf32)
+            self.assertEqual(args.param_drift_every, 0)
 
     def test_harness_flags_parse_official_values(self):
         args = _parse_sana(["--model_id", VIDEO_MODEL_ID,
@@ -189,14 +221,46 @@ class TestEncodeLatents(unittest.TestCase):
     CFG_WAN = types.SimpleNamespace(z_dim=2, latents_mean=[1.0, -2.0], latents_std=[0.5, 4.0])
 
     def test_video_none_avoids_missing_scaling_factor(self):
-        """Shipped bug #1: AutoencoderKLWan has no scaling_factor. Default 'none'
-        must run as a no-op 1.0 scale (broken distribution, but no AttributeError)."""
+        """Legacy repro path (pre-fix 'none' + 'sample'): AutoencoderKLWan has no
+        scaling_factor, so the no-normalize path runs as a no-op 1.0 scale — broken
+        distribution, but no AttributeError. Callers must pass the resolved args values
+        explicitly; the function-signature defaults below are the PRE-FIX values (see
+        _encode_latents docstring)."""
         from train_sana import _encode_latents
         base = torch.arange(8, dtype=torch.float32).reshape(1, 2, 1, 2, 2)
         model = _fake_model(True, types.SimpleNamespace(), _FakeKLOutput(base))
         # config intentionally has NO scaling_factor and no latents_* attributes
         result = _encode_latents(model, torch.zeros((1, 3, 1, 4, 4)), torch.device("cpu"))
         self.assertTrue(torch.equal(result, base + 100.0))  # posterior .sample(), unscaled
+
+    def test_flagless_video_defaults_encode_official_latents(self):
+        """s78 regression guard: the values a flagless sana VIDEO run actually resolves
+        (wan + mode) must produce (mu - latents_mean) / latents_std — the distribution
+        SanaVideoPipeline samples from and un-normalizes back out of before decode."""
+        from train_sana import _encode_latents
+        args = _parse_sana(["--model_id", VIDEO_MODEL_ID, "--is_video"])
+        base = torch.arange(8, dtype=torch.float32).reshape(1, 2, 1, 2, 2)
+        mean = torch.tensor([1.0, -2.0]).view(1, 2, 1, 1, 1)
+        std = torch.tensor([0.5, 4.0]).view(1, 2, 1, 1, 1)
+        model = _fake_model(True, self.CFG_WAN, _FakeKLOutput(base))
+        result = _encode_latents(model, torch.zeros((1, 3, 1, 4, 4)), torch.device("cpu"),
+                                 video_latent_norm=args.sana_video_latent_norm,
+                                 latent_sample=args.sana_latent_sample)
+        # .mode() == base (no posterior noise), then per-channel wan normalization
+        torch.testing.assert_close(result, (base - mean) / std)
+
+    def test_flagless_image_defaults_keep_posterior_sample(self):
+        """s78 gate guard: a flagless sana IMAGE run with a latent_dist VAE must still
+        take posterior .sample() (the shipped, proven-stable image behavior)."""
+        from train_sana import _encode_latents
+        args = _parse_sana(["--model_id", VIDEO_MODEL_ID])
+        base = torch.arange(8, dtype=torch.float32).reshape(1, 2, 2, 2)
+        cfg = types.SimpleNamespace(scaling_factor=0.5)
+        model = _fake_model(False, cfg, _FakeKLOutput(base))
+        result = _encode_latents(model, torch.zeros((1, 3, 4, 4)), torch.device("cpu"),
+                                 video_latent_norm=args.sana_video_latent_norm,
+                                 latent_sample=args.sana_latent_sample)
+        torch.testing.assert_close(result, (base + 100.0) * 0.5)
 
     def test_video_wan_norm_with_mode(self):
         from train_sana import _encode_latents
@@ -288,6 +352,18 @@ class TestShippedVideoConfigs(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "train_sana_video.json"), encoding="utf-8") as f:
             cfg = json.load(f)
         self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, cfg["sample_prompts"])))
+
+    def test_video_config_does_not_pin_the_fixed_defaults(self):
+        """s78: the fix is in the DEFAULTS, so the shipped video config must not pin the
+        parity flags — pinning them would make a flagless run prove nothing about defaults.
+        (It pinned sana_* values during the investigation; stripped 2026-11-03.)"""
+        with open(os.path.join(REPO_ROOT, "train_sana_video.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        pinned = {k: cfg[k] for k in cfg if k.startswith("sana_")}
+        self.assertEqual(pinned, {}, f"train_sana_video.json pins harness keys: {pinned}")
+        self.assertTrue(cfg["is_video"], "the strip test only means something for video config")
+        self.assertEqual(cfg["te_quantization"], "int4")   # shipped production regime, untouched
+        self.assertEqual(cfg["cond_dropout"], 0.1)
 
     def test_video_vae_dtype_flag_reaches_model_load(self):
         """--sana_video_vae_dtype fp32 casts the video VAE; default leaves it bf16."""
