@@ -717,6 +717,8 @@ class EveryDreamOptimizer:
                 expected_type=self.te_config["optimizer"],
                 log_label="text encoder optimizer state"
             )
+        if self.optimizer_unet is not None and not os.path.exists(unet_optimizer_state_path):
+            logging.warning(f"{Fore.LIGHTYELLOW_EX} No unet optimizer state at {unet_optimizer_state_path}; starting fresh{Style.RESET_ALL}")
         if (
             os.path.exists(unet_optimizer_state_path)
             and self.optimizer_unet is not None
@@ -1028,6 +1030,33 @@ class EveryDreamOptimizer:
         return {"state": new_state, "param_groups": new_groups}
 
     @staticmethod
+    def _summarize_optimizer_state(optimizer: torch.optim.Optimizer) -> tuple[int, int, float]:
+        """
+        Returns (params_with_state, total_params, l2 norm over all floating-point
+        state tensors except 'step'). A real resumed state has nonzero moments.
+        """
+        total_params = sum(len(g["params"]) for g in optimizer.param_groups)
+        params_with_state = 0
+        sum_sq = 0.0
+        for param_state in optimizer.state.values():
+            if not param_state:
+                continue
+            params_with_state += 1
+            for key, value in param_state.items():
+                if key != "step" and torch.is_tensor(value) and value.is_floating_point():
+                    sum_sq += value.detach().float().pow(2).sum().item()
+        return params_with_state, total_params, sum_sq ** 0.5
+
+    @staticmethod
+    def _log_loaded_state_summary(optimizer: torch.optim.Optimizer, log_label: str):
+        with_state, total, norm = EveryDreamOptimizer._summarize_optimizer_state(optimizer)
+        message = f"  {log_label}: {with_state}/{total} params have state, state norm {norm:.4g}"
+        if with_state == 0 or norm == 0.0:
+            logging.warning(f"{Fore.LIGHTYELLOW_EX}{message} -- loaded state is EMPTY/ZERO, resume had no effect{Style.RESET_ALL}")
+        else:
+            logging.info(message)
+
+    @staticmethod
     def _load_optimizer(
         optimizer: torch.optim.Optimizer, path: str, expected_type: str = None, log_label="optimizer state"
     ):
@@ -1049,6 +1078,8 @@ class EveryDreamOptimizer:
             state_dict = EveryDreamOptimizer._reconcile_optimizer_state_dict(state_dict, optimizer)
             optimizer.load_state_dict(state_dict)
             logging.info(f" Loaded {log_label} from {path}")
+            if isinstance(optimizer, torch.optim.Optimizer):
+                EveryDreamOptimizer._log_loaded_state_summary(optimizer, log_label)
         except Exception as e:
             logging.warning(
                 f"{Fore.LIGHTYELLOW_EX}**Failed to load optimizer state from {path}, optimizer state will not be loaded, \n * Exception: {e}{Style.RESET_ALL}"

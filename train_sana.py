@@ -259,11 +259,14 @@ def _setup_sana_args(args: Namespace) -> Namespace:
     # it via a JSON config (resume_ckpt is what EveryDreamOptimizer.load() uses)
     if args.resume_from is None:
         args.resume_from = args.resume_ckpt
-    if args.resume_ckpt is None:
-        args.resume_ckpt = args.resume_from
 
     if args.resume_from == 'findlast':
         args.resume_from = find_last_checkpoint(args.logdir, resolve_to_transformer=True)
+
+    # Mirror AFTER resolving findlast: EveryDreamOptimizer.load() reads resume_ckpt,
+    # and an unresolved 'findlast' made it look for optimizer_unet.pt in the CWD.
+    if args.resume_ckpt is None or args.resume_ckpt == 'findlast':
+        args.resume_ckpt = args.resume_from
 
     if args.lora_resume == 'findlast':
         args.lora_resume = find_last_lora(args.logdir)
