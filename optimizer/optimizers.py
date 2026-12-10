@@ -1043,7 +1043,10 @@ class EveryDreamOptimizer:
                 continue
             params_with_state += 1
             for key, value in param_state.items():
+                if hasattr(value, 'dequantize'):
+                    value = value.dequantize()
                 if key != "step" and torch.is_tensor(value) and value.is_floating_point():
+                    # Dequantize torchao quantized optimizer states before norm computation
                     sum_sq += value.detach().float().pow(2).sum().item()
         return params_with_state, total_params, sum_sq ** 0.5
 
@@ -1078,11 +1081,17 @@ class EveryDreamOptimizer:
             state_dict = EveryDreamOptimizer._reconcile_optimizer_state_dict(state_dict, optimizer)
             optimizer.load_state_dict(state_dict)
             logging.info(f" Loaded {log_label} from {path}")
+        except Exception as e:
+            logging.warning(
+                f"{Fore.LIGHTYELLOW_EX}**Failed to load optimizer state from {path}, optimizer state will not be loaded, \n * Exception: {e}{Style.RESET_ALL}"
+            )
+            pass
+        try:
             if isinstance(optimizer, torch.optim.Optimizer):
                 EveryDreamOptimizer._log_loaded_state_summary(optimizer, log_label)
         except Exception as e:
             logging.warning(
-                f"{Fore.LIGHTYELLOW_EX}**Failed to load optimizer state from {path}, optimizer state will not be loaded, \n * Exception: {e}{Style.RESET_ALL}"
+                f"{Fore.LIGHTYELLOW_EX}** Optimizer state loaded ok but unable to log details: {repr(e)}{Style.RESET_ALL}"
             )
             pass
 
