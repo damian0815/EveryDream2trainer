@@ -1020,11 +1020,18 @@ def save_model_lora(model: TrainingModel, save_path: str):
 
 
 def find_last_checkpoint(logdir, is_ema=False, resolve_to_transformer=False,
-                         markers=("model_index.json", "model_id.txt")):
+                         markers=None, spec=None):
     """
     Finds the last checkpoint in the logdir, recursively.
     `markers` selects which marker files identify a checkpoint directory.
+    When a TrainBaseSpec is provided and `markers` is not overridden, its
+    ``checkpoint_markers`` are used (bd s6t.4); without a spec the legacy
+    marker tuple keeps train.py behavior unchanged.
     """
+    if markers is None:
+        markers = tuple(spec.checkpoint_markers) if spec is not None \
+            else ("model_index.json", "model_id.txt")
+
     last_ckpt = None
     last_date = None
 
@@ -1059,15 +1066,17 @@ def find_last_checkpoint(logdir, is_ema=False, resolve_to_transformer=False,
         return transformer_files[0]
 
 
-def find_last_lora(logdir):
+def find_last_lora(logdir, spec=None):
     """
     Finds the last LoRA adapter checkpoint in the logdir, recursively.
     LoRA adapter dirs (loadable via pipe.load_lora_weights) are identified by
     adapter_config.json, written by save_lora_weights. SANA LoRA saves add
     model_id.txt (save_sana_lora). model_index.json is deliberately NOT a
     marker here: it identifies full-model dirs that load_lora_weights cannot
-    read.
+    read. With a TrainBaseSpec, its ``lora_markers`` are used instead (bd s6t.4).
     """
+    if spec is not None:
+        return find_last_checkpoint(logdir, markers=tuple(spec.lora_markers))
     return find_last_checkpoint(
         logdir,
         markers=("adapter_config.json", "model_id.txt")
