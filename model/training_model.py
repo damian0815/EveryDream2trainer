@@ -1080,27 +1080,39 @@ def _check_pipe(pipe):
             logging.warning("** Pipeline config specifies time_cond_proj_dim but this will be ignored")
 
 
-def apply_lora_training_config(args, unet=None, text_encoder=None, text_encoder_2=None) -> None:
+def apply_lora_training_config(args, unet=None, text_encoder=None, text_encoder_2=None,
+                               backbone_target_modules=None, te_target_modules=None,
+                               adapter_name="default") -> None:
     """Attach fresh LoRA adapters to trainable components at load time.
     Call only when args.lora is set and args.lora_resume is None; resume instead
-    uses pipe.load_lora_weights(), which attaches the adapter from the file's config."""
+    uses pipe.load_lora_weights(), which attaches the adapter from the file's config.
+
+    *backbone_target_modules* / *te_target_modules* let spec-driven loaders pass
+    per-base target lists (TrainBaseSpec.lora_targets); omitting them keeps the
+    legacy SD/SDXL defaults. *adapter_name* names the PEFT adapter (the generic
+    diffusers path uses 'default', which the savers extract explicitly)."""
     from peft import LoraConfig
+
+    if backbone_target_modules is None:
+        backbone_target_modules = ["to_k", "to_q", "to_v", "to_out.0"]
+    if te_target_modules is None:
+        te_target_modules = ["q_proj", "k_proj", "v_proj", "out_proj"]
 
     if not args.disable_textenc_training and text_encoder is not None:
         text_lora_config = LoraConfig(
             r=args.lora_rank, lora_alpha=args.lora_alpha, init_lora_weights=True,
-            target_modules=["q_proj", "k_proj", "v_proj", "out_proj"],
+            target_modules=te_target_modules,
         )
-        text_encoder.add_adapter(text_lora_config)
+        text_encoder.add_adapter(text_lora_config, adapter_name=adapter_name)
         if text_encoder_2 is not None:
-            text_encoder_2.add_adapter(text_lora_config)
+            text_encoder_2.add_adapter(text_lora_config, adapter_name=adapter_name)
 
     if not args.disable_unet_training and unet is not None:
         unet_lora_config = LoraConfig(
             r=args.lora_rank, lora_alpha=args.lora_alpha, init_lora_weights=True,
-            target_modules=["to_k", "to_q", "to_v", "to_out.0"],
+            target_modules=backbone_target_modules,
         )
-        unet.add_adapter(unet_lora_config)
+        unet.add_adapter(unet_lora_config, adapter_name=adapter_name)
         logging.info(" * Applied LoRA config to unet/transformer")
 
 
