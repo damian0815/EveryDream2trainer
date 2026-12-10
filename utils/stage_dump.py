@@ -30,9 +30,9 @@ Behavior contract:
   their 'step' is informational.
 
 Stage ids NOISY_LATENTS/MODEL_PRED/LOSS_TARGET are emitted from
-core.loss_sana.compute_sana_loss, so any extra forwards through that function
-(teacher distillation, DPO, self-flow) consume dump budget too — harness runs
-keep those paths off.
+core.loss_diffusers.compute_diffusers_loss (core.loss_sana delegates to it), so
+any extra forwards through that function (teacher distillation, DPO, self-flow)
+consume dump budget too — harness runs keep those paths off.
 """
 import json
 import logging
