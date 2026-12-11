@@ -117,6 +117,9 @@ def generate_samples(
     vae_dtype,
     swap_ema_requested: bool = False,
 ) -> None:
+    if getattr(sample_generator, "disabled", False):
+        # --sample_prompts "" — sampling is off for this run (bd at0).
+        return
     with isolate_rng():
         sample_generator.reload_config()
         if batch is not None:

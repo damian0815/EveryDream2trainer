@@ -196,6 +196,15 @@ class SampleGenerator:
         self.video_frames = video_frames
         self.video_fps = video_fps
 
+        # --sample_prompts "" / "None" disables ALL sampling for the run
+        # (pretrain/cadence/semaphore/end/EMA/external). Without this sentinel
+        # an empty prompt set falls back to random training-caption samples.
+        self.disabled = (config_file_path is not None
+                         and str(config_file_path).strip().lower() in ("", "none"))
+        if self.disabled:
+            self.config_file_path = None
+            sample_requests = []
+
         self.default_resolution = default_resolution
         self.default_seed = default_seed
         self.sample_steps = default_sample_steps
@@ -842,6 +851,8 @@ class SampleGenerator:
 
 
     def should_generate_samples(self, global_step, local_step):
+        if self.disabled:
+            return False
         if self.sample_steps is not None and self.sample_steps > 0:
             return ((global_step + 1) % self.sample_steps) == 0
         else:

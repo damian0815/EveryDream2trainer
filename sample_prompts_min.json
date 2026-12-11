@@ -1,0 +1,17 @@
+{
+  "batch_size": 1,
+  "seed": 555,
+  "cfgs": [6],
+  "scheduler": "dpm++_2m",
+  "num_inference_steps": 1,
+  "show_progress_bars": false,
+  "generate_pretrain_samples": false,
+  "generate_end_samples": false,
+  "samples": [
+    {
+      "prompt": "a cat batting a small toy across a wooden floor",
+      "size": [256, 256],
+      "cfgs": [6]
+    }
+  ]
+}

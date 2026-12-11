@@ -233,7 +233,8 @@ def build_argparser(
     argparser.add_argument("--run_name", type=str, required=False, default=None,
                            help="Run name for wandb (child of project name), and comment for tensorboard")
     argparser.add_argument("--sample_prompts", type=str, default="sample_prompts.txt",
-                           help="Text file with prompts to generate test samples from, or JSON file with sample generator settings")
+                           help="Text file with prompts to generate test samples from, or JSON file with sample "
+                                "generator settings. Pass an empty string (\"\") or \"None\" to disable sampling entirely.")
     argparser.add_argument("--sample_steps", type=int, default=250,
                            help="Number of steps between samples (def: 250)")
     argparser.add_argument("--save_ckpt_dir", type=str, default=None,
