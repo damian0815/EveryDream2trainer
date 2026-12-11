@@ -9,6 +9,10 @@ No hostname or IP belongs in the script, the repo, or an issue tracker.
 ## Quick start
 
 ```bash
+# 0. If the provider gave you a "Master" socket instead of key+port:
+#    (socket already established, e.g. by the vast.ai client)
+bash scripts/remote_gpu.sh --sock /tmp/ed_gpu_ssh/ssh.sock --host root@<ip> check
+
 # 1. Is the box healthy and are the SANA-Video weights cached?
 bash scripts/remote_gpu.sh --host root@<ip>:<port> check
 
@@ -35,6 +39,7 @@ All options go **before** the subcommand.
 | Option | Meaning |
 |---|---|
 | `--host <[user@]host[:port]>` | Required per invocation; falls back to `$ED_GPU_HOST`. A trailing `:port` is converted to `ssh -p`. |
+| `--sock <path>` | Multiplex over an already-established ssh **Master socket** (`ssh -S <path> …`; vast.ai's "Master" connection), i.e. adds `-o ControlPath=<path>`. Falls back to `$ED_GPU_SSH_SOCK`. The `user@host` you pass must match the socket's master, or ssh falls back to a fresh direct connection. |
 | `--path <dir>` | Remote repo directory; falls back to `$ED_GPU_REPO_PATH`. Needed by `run`, `up`, `down <relative>`. |
 | `-i <key>` | SSH identity file. |
 | `-p <port>` | SSH port (alternative to embedding it in `--host`). |
@@ -73,13 +78,26 @@ scripts/remote_gpu.sh --host "$SOME_HOST" --path "$SOME_DIR" down <artifact-path
    `check` first; the first `run` that needs
    `Efficient-Large-Model/SANA-Video_2B_480p_diffusers` will download it into
    `~/.cache/huggingface` (or `$HF_HOME`) — expect many GB and minutes, which
-   is why `check` verifies the cache. Training uses the box's system python
-   (image-provided CUDA stack); there is no venv bootstrap step.
-3. **Artifacts rot with the host.** The box can vanish between sessions.
+   is why `check` verifies the cache.
+3. **Python bootstrap (as of 2026-12-11).** Images vary: one box shipped the
+   full CUDA diffusers stack in system python; a later one shipped **bare
+   torch** (2.11.0+cu130) in a PEP-668 externally-managed environment whose
+   `venv`/ensurepip is broken. The portable bootstrap is **uv**:
+
+   ```bash
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   cd <remote repo> && uv sync                    # .venv from uv.lock
+   uv pip install tensorboard pynvml ftfy         # not in the lock, needed by train_sana.py
+   .venv/bin/python train_sana.py ...             # or PATH=<repo>/.venv/bin:$PATH
+   ```
+
+   `check`/`find-python` reflect the system python only; if they show torch but
+   no diffusers, use the `.venv` above.
+4. **Artifacts rot with the host.** The box can vanish between sessions.
    Anything you want to keep — logs, dumps, sample videos, checkpoints — must
    come down via `down` *before* the session ends. `remote_downloads/` is
    excluded from `up` so pulls don't bounce back.
-4. **Slow local network, fast remote.** To download HuggingFace assets through
+5. **Slow local network, fast remote.** To download HuggingFace assets through
    the remote's connection, open a SOCKS proxy and point a *local* download
    through it:
 
@@ -93,7 +111,7 @@ scripts/remote_gpu.sh --host "$SOME_HOST" --path "$SOME_DIR" down <artifact-path
    URLs: `pip install "requests[socks]"` in the *local* environment.)
    The reverse direction works too: run the download remotely via `run --`
    with `HF_HOME` set, then `up`/`down` is unnecessary for weights at all.
-5. **SSH config note.** Options passed to `rsync -e` are split on spaces, so
+6. **SSH config note.** Options passed to `rsync -e` are split on spaces, so
    key paths / usernames containing spaces aren't supported — put those in
    `~/.ssh/config` and pass `--host <alias>` instead.
 

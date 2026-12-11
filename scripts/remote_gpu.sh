@@ -12,6 +12,10 @@
 #   # What's on that box?
 #   bash scripts/remote_gpu.sh --host root@my-gpu-box.example:22100 check
 #
+#   # Reuse an already-open "Master" socket (vast.ai style multiplexing) —
+#   # the socket must already be established by the provider/`ssh -M`:
+#   bash scripts/remote_gpu.sh --sock /tmp/ed_gpu_ssh/ssh.sock --host root@1.2.3.4 check
+#
 #   # Which python does the box resolve?
 #   bash scripts/remote_gpu.sh --host root@my-gpu-box.example:22100 find-python
 #
@@ -25,6 +29,9 @@
 #
 # All options go BEFORE the subcommand:
 #   --host <[user@]host[:port]>  required; falls back to $ED_GPU_HOST
+#   --sock <path>                existing ssh Master socket to multiplex over
+#                                (equivalent to `ssh -S <path>`); falls back to
+#                                $ED_GPU_SSH_SOCK
 #   --path <remote repo dir>     optional; falls back to $ED_GPU_REPO_PATH
 #   -i <key>                     ssh identity file
 #   -p <port>                    ssh port (alternative to host:port)
@@ -58,6 +65,8 @@ Usage: scripts/remote_gpu.sh [options] <subcommand> [subcommand args]
 
 Options (before the subcommand):
   --host <[user@]host[:port]>  Remote GPU host. Required; falls back to $ED_GPU_HOST.
+  --sock <path>                Existing ssh Master socket to reuse (ssh -S).
+                               Falls back to $ED_GPU_SSH_SOCK.
   --path <dir>                 Remote repo directory. Falls back to $ED_GPU_REPO_PATH.
   -i <key>                     SSH identity file.
   -p <port>                    SSH port (alternative to embedding :port in --host).
@@ -73,6 +82,8 @@ Subcommands:
 
 Examples:
   scripts/remote_gpu.sh --host root@my-gpu-box.example:22100 check
+  scripts/remote_gpu.sh --sock /tmp/ed_gpu_ssh/ssh.sock --host root@1.2.3.4 check
+  ED_GPU_SSH_SOCK=/tmp/ed_gpu_ssh/ssh.sock ED_GPU_HOST=root@1.2.3.4 scripts/remote_gpu.sh check
   scripts/remote_gpu.sh --host root@my-gpu-box.example:22100 --path /workspace/EveryDream2trainer \
       run -- 'python train_sana.py --config train_sana_video.json'
   ED_GPU_HOST=user@host ED_GPU_REPO_PATH=/workspace/EveryDream2trainer \
@@ -83,6 +94,7 @@ EOF
 
 HOST="${ED_GPU_HOST:-}"
 REMOTE_PATH="${ED_GPU_REPO_PATH:-}"
+SOCK="${ED_GPU_SSH_SOCK:-}"
 SSH_ARGS=(-o StrictHostKeyChecking=accept-new -o BatchMode=yes)
 SUBCOMMAND=""
 SUBARGS=()
@@ -90,6 +102,7 @@ SUBARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --host)  HOST="$2"; shift 2 ;;
+    --sock)  SOCK="$2"; shift 2 ;;
     --path)  REMOTE_PATH="$2"; shift 2 ;;
     -i)      SSH_ARGS+=(-i "$2"); shift 2 ;;
     -p)      SSH_ARGS+=(-p "$2"); shift 2 ;;
@@ -120,6 +133,13 @@ fi
 if [[ "$HOST" =~ ^(.+):([0-9]+)$ ]]; then
   HOST="${BASH_REMATCH[1]}"
   SSH_ARGS+=(-p "${BASH_REMATCH[2]}")
+fi
+
+# Multiplex over an already-established ssh Master socket (vast.ai "Master"
+# connections). Must match the master's user/host/port or ssh falls back to a
+# fresh direct connection.
+if [[ -n "$SOCK" ]]; then
+  SSH_ARGS+=(-o "ControlPath=$SOCK")
 fi
 
 # rsync -e string: plain space-joined so rsync's word-split reassembles the

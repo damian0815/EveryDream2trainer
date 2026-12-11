@@ -87,6 +87,60 @@ with batch and the step is the dominant cost.
 
 ---
 
+## Results — Z-Image-Turbo on a 16 GB consumer card (2026-12-11, bd at0)
+
+Weights: upstream **`Tongyi-MAI/Z-Image-Turbo`** (fp32 checkpoint), quantized at
+load time by the pipeline-level quantizer — NOT the pre-quantized
+`mzbac/Z-Image-Turbo-8bit` repo (loading those is bd 8pz, still open).
+
+Measured on **RTX 5060 Ti** (15 850 MiB, sm_120), container with **15 GB system
+RAM** + 8 GB swap. Stack: torch 2.15.0, diffusers 0.42.1, transformers 5.22.1,
+accelerate 1.15.0, bitsandbytes 0.50.2, torchao 0.18.0, peft 0.21.2,
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Same probe, config:
+`--backbone-quantization torchao_int8 --te-quantization torchao_int8
+--resolution 1024 --rank 16 --steps 3`.
+
+| Stage | Peak alloc | Peak reserved | GPU free |
+|---|---|---|---|
+| after_load | 6 377 | **6 544** | 9 432 |
+| text_encode | 6 816 | **6 996** | 9 290 |
+| vae_encode | 7 626 | **7 870** | 7 742 |
+| first step / steady | 8 578 | **8 810** | 6 738 |
+
+Reads as **fits a 16 GB card with ~6.6 GiB headroom** — but the config differs
+from the table above in one load-bearing way: this box's system RAM forces
+diffusers' `device_map="balanced"` into its **CPU-offload branch**, so the
+text encoder census reads `devices=['meta']` — the 4.02B Qwen3 encoder is NOT
+VRAM-resident (weights materialize per forward via the accelerate hook). The
+8.8 GiB is therefore *not* an improvement over the 32 GB box's 11.6 GiB
+torchao-int8 + int4-TE figure; it is the same pipeline with the TE parked in
+system RAM. Expect slow text encoding and prompt-embedding caching to matter.
+
+Steps 0–2 report an identical loss (0.60796) **by design**: the probe reuses the
+same latents/noise/timesteps and never takes an optimizer step — it measures
+VRAM of the fwd+bwd seam, not convergence.
+
+### The bitsandbytes int4 text-encoder crash (box-RAM-limited, not an ED2 bug)
+
+The intended config (`--te-quantization int4`, bnb NF4) fails to **load** on
+this box: `RuntimeError: Tensor.item() cannot be called on meta tensors` from
+`bnb Linear4bit._save_to_state_dict → quant_state.as_dict → offset.item()`.
+Chain: pipeline RAM budget → diffusers `load_sub_model` takes
+`device_map[""] == "cpu"` (offload branch; it logs *"Some parameters are on the
+meta device because they were offloaded to the cpu."*) → `accelerate`
+`dispatch_model → attach_execution_device_hook` probes
+`len(module.state_dict()) > 0` on child modules whose bnb quant-state is still
+meta. This is the known upstream bnb/accelerate meta-quant-state interaction
+(bnb#1525 family) — torchao tensor subclasses survive the identical meta/offload
+state (probe 3 above). The old 32 GB-RAM box never entered the offload branch,
+which is why this path was clean on 2026-12-10. **Consequence: any run using
+`--te_quantization int4/int8` (bnb) through the pipeline-level quantizer needs
+enough system RAM for `balanced` to skip CPU-offload** — on small-RAM hosts use
+`torchao_*` TE quantization or a bigger box (bd at0 SANA checks 2/4 ride this
+exact path).
+
+---
+
 ## What these numbers do **not** include
 
 Every one of these adds to the figures above — treat the table as a floor:
@@ -138,7 +192,8 @@ only by swapping 18 blocks to system RAM, and ~48 GB without gradient checkpoint
 ## Reproducing
 
 ```bash
-# from the repo root, on the GPU box (system python ships the CUDA stack)
+# from the repo root, on the GPU box (system python if it ships the CUDA stack;
+# otherwise `uv sync` + the extras per doc/REMOTE_GPU.md, then .venv/bin/python)
 bash scripts/remote_gpu.sh --host <user@host:port> -i <key> --path <remote repo> up
 
 python scripts/qlora_vram_probe.py --base zimage \
