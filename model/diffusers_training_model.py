@@ -26,6 +26,7 @@ module (epic scope boundary).
 from __future__ import annotations
 
 import copy
+import gc
 import json
 import logging
 import os
@@ -41,6 +42,7 @@ import torch.nn as nn
 
 from model.bases import TrainBaseSpec, quant_backend
 from model.dtype_utils import resolve_dtype
+from model.mlx_affine import load_prequant_safetensors_dir
 from optimizer.optimizers import EveryDreamOptimizer
 
 
@@ -158,6 +160,12 @@ class DiffusersTrainingModel:
     complex_human_instruction: list = field(default_factory=list)
     has_training_adapter: bool = False
     is_kbit_prepared: bool = False
+    # Component -> quantization format AS LOADED (bd 8pz), derived from the
+    # loader's realised state, never from the CLI flags alone. A pre-quantized
+    # community repo whose int8 was dequantized to dense bf16 transport has no
+    # backbone entry unless --backbone_quantization torchao_* re-quantized it
+    # at load; an int8/quantized fallback text encoder does get one.
+    components_quantized: dict[str, str] = field(default_factory=dict)
     # Class the pipeline was actually loaded as (custom remote-code pipelines
     # are not reachable via getattr(diffusers, name) after the fact).
     loaded_pipeline_class: Optional[type] = None
@@ -397,7 +405,11 @@ def load_diffusers_model(args, spec: TrainBaseSpec) -> DiffusersTrainingModel:
     support. Freezes the text encoder(s) (unless the base declares
     ``te_trainable`` and the user enabled it) and the VAE.
     """
-    pipe = _load_diffusers_pipeline(args, spec)
+    if _detect_prequantized(args.model_id) == "mlx_affine":
+        pipe, components_quantized = _load_prequantized_pipeline(args, spec)
+    else:
+        pipe = _load_diffusers_pipeline(args, spec)
+        components_quantized = _record_pipeline_quantization(args, spec)
 
     # Cast the text encoder to the policy's default dtype — a no-op for the
     # shipped SANA configs, but required when the pipeline default is fp32.
@@ -442,6 +454,7 @@ def load_diffusers_model(args, spec: TrainBaseSpec) -> DiffusersTrainingModel:
         max_sequence_length=(getattr(args, "max_sequence_length", None)
                              or spec.default_max_sequence_length),
         complex_human_instruction=getattr(args, "complex_human_instruction", []) or [],
+        components_quantized=components_quantized,
         loaded_pipeline_class=type(pipe),
     )
 
@@ -731,6 +744,223 @@ def _load_diffusers_pipeline(args, spec: TrainBaseSpec):
     return pipe
 
 
+def _detect_prequantized(model_id: str) -> str | None:
+    """Detect whether *model_id* ships an MLX-affine pre-quantized repo.
+
+    Inspects root ``quantization.json`` (either top-level ``mode == "affine"``
+    or per-layer entries in ``layers[]`` carrying ``mode == "affine"``). Returns
+    ``"mlx_affine"`` when matched, otherwise ``None``.
+    """
+    if not model_id:
+        return None
+    if os.path.isdir(model_id):
+        qjson_path = os.path.join(model_id, "quantization.json")
+        if not os.path.isfile(qjson_path):
+            return None
+    else:
+        try:
+            from huggingface_hub import hf_hub_download
+            qjson_path = hf_hub_download(model_id, "quantization.json")
+        except Exception:
+            return None
+
+    try:
+        with open(qjson_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    if data.get("mode") == "affine":
+        return "mlx_affine"
+    layers = data.get("layers")
+    if isinstance(layers, list) and any(
+        isinstance(entry, dict) and entry.get("mode") == "affine" for entry in layers
+    ):
+        return "mlx_affine"
+    return None
+
+
+def _record_pipeline_quantization(args, spec: TrainBaseSpec) -> dict[str, str]:
+    """Derive realised ``components_quantized`` map for a standard pipeline load."""
+    recorded: dict[str, str] = {}
+    te_q = getattr(args, "te_quantization", "none")
+    backbone_q = getattr(args, "backbone_quantization", "none")
+    if _is_quantized(te_q):
+        for comp in spec.quantize_infer:
+            recorded[comp] = te_q
+    if _is_quantized(backbone_q):
+        for comp in spec.quantize_trainable:
+            recorded[comp] = backbone_q
+    return recorded
+
+
+def _resolve_prequant_repo_dir(model_id: str) -> str:
+    """Return a local directory for a pre-quantized repo (downloading non-TE files if Hub)."""
+    if os.path.isdir(model_id):
+        return model_id
+    from huggingface_hub import snapshot_download
+    return snapshot_download(model_id, ignore_patterns=["text_encoder/*"])
+
+
+def _load_prequant_backbone(
+    repo_dir: str,
+    args,
+    spec: TrainBaseSpec,
+    default_dtype: torch.dtype,
+    components_quantized: dict[str, str],
+) -> nn.Module:
+    """Meta-build, MLX-affine dequantize, and optionally torchao-quantize the backbone.
+
+    Sequenced to keep peak host RAM bounded on 15-16 GB machines: dequantize to
+    CPU bf16, free the state dict, run ``torchao.quantize_`` on CPU, and move
+    to CUDA before the text encoder is loaded.
+    """
+    backbone_q = getattr(args, "backbone_quantization", "none")
+    backend, bits = quant_backend(backbone_q)
+    if backend == "bnb":
+        raise ValueError(
+            f"Component {spec.backbone_attr!r} in {args.model_id!r} is pre-quantized "
+            f"(mlx_affine) and cannot be combined with --backbone_quantization {backbone_q!r}; "
+            f"use 'none' or a torchao_* mode."
+        )
+    if backend != "none":
+        if not getattr(args, "lora", False):
+            raise ValueError(
+                "--backbone_quantization requires --lora: QLoRA is the only supported "
+                "quantized-training mode — full-weight training on quantized weights "
+                "is unsupported."
+            )
+        if not (spec.capabilities.quantization_trainable and spec.quantize_trainable):
+            raise ValueError(
+                f"{spec.label} does not support backbone quantization "
+                f"(spec.quantize_trainable is empty / capability off); remove "
+                f"--backbone_quantization."
+            )
+
+    backbone_cls = _resolve_diffusers_class(spec.backbone_class)
+    if backbone_cls is None:
+        raise RuntimeError(
+            f"diffusers has no backbone class {spec.backbone_class!r} (base {spec.id!r})"
+        )
+
+    transformer_dir = os.path.join(repo_dir, spec.backbone_attr)
+    config = backbone_cls.load_config(transformer_dir)
+    with torch.device("meta"):
+        backbone = backbone_cls.from_config(config)
+
+    state_dict = load_prequant_safetensors_dir(transformer_dir, out_dtype=default_dtype)
+    backbone.load_state_dict(state_dict, strict=True, assign=True)
+    del state_dict
+    gc.collect()
+    # Unquantized tensors in MLX-affine shards (norms, biases, small linears)
+    # are stored as F32 and pass through untouched; align the whole backbone
+    # to default_dtype before quantize_() or forward.
+    backbone.to(dtype=default_dtype)
+
+    if backend == "torchao":
+        from torchao.quantization import quantize_
+        quantize_(backbone, _torchao_quant_type(bits))
+        gc.collect()
+        if torch.cuda.is_available():
+            backbone.to("cuda")
+        components_quantized[spec.backbone_attr] = backbone_q
+
+    return backbone
+
+
+def _load_prequant_scheduler(repo_dir: str, spec: TrainBaseSpec):
+    """Load scheduler standalone from *repo_dir*/scheduler."""
+    sched_dir = os.path.join(repo_dir, "scheduler")
+    sched_cls = None
+    cfg_path = os.path.join(sched_dir, "scheduler_config.json")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cls_name = json.load(f).get("_class_name")
+            if cls_name:
+                sched_cls = _resolve_diffusers_class(cls_name)
+        except (OSError, json.JSONDecodeError):
+            pass
+    if sched_cls is None:
+        from diffusers import FlowMatchEulerDiscreteScheduler
+        sched_cls = FlowMatchEulerDiscreteScheduler
+    return sched_cls.from_pretrained(repo_dir, subfolder="scheduler")
+
+
+def _load_prequant_text_encoder(
+    args,
+    spec: TrainBaseSpec,
+    default_dtype: torch.dtype,
+    components_quantized: dict[str, str],
+):
+    """Load the fallback dense/quantized text encoder from ``spec.prequant_te_fallback``."""
+    te_q = getattr(args, "te_quantization", "none")
+    te_kwargs: dict[str, Any] = {"subfolder": "text_encoder", "dtype": default_dtype}
+    if _is_quantized(te_q):
+        if not (spec.capabilities.quantization_infer and spec.quantize_infer):
+            raise ValueError(
+                f"{spec.label} does not support quantizing inference components "
+                f"(spec.quantize_infer is empty / capability off); remove --te_quantization."
+            )
+        te_kwargs["quantization_config"] = _quant_config(te_q, "infer")
+        te_kwargs["device_map"] = "balanced"
+        max_memory = parse_pipeline_max_memory(getattr(args, "pipeline_max_memory", None))
+        if max_memory is not None:
+            te_kwargs["max_memory"] = max_memory
+        components_quantized["text_encoder"] = te_q
+
+    te_source = spec.prequant_te_fallback
+    if not te_source:
+        raise RuntimeError(
+            f"Pre-quantized repo {args.model_id!r} cannot load its pre-quantized text_encoder "
+            f"in v1 and base {spec.id!r} defines no prequant_te_fallback."
+        )
+    from transformers import AutoModel
+    return AutoModel.from_pretrained(te_source, **te_kwargs)
+
+
+def _load_prequantized_pipeline(args, spec: TrainBaseSpec) -> tuple[Any, dict[str, str]]:
+    """Standalone component load for MLX-affine pre-quantized repos (bd 8pz / uy8)."""
+    components_quantized: dict[str, str] = {}
+    repo_dir = _resolve_prequant_repo_dir(args.model_id)
+
+    resolved_dtype = resolve_dtype(spec.dtype_policy)
+    default_dtype = resolved_dtype["default"] if isinstance(resolved_dtype, dict) else resolved_dtype
+    vae_dtype = (
+        resolved_dtype.get("vae", default_dtype)
+        if isinstance(resolved_dtype, dict)
+        else default_dtype
+    )
+
+    backbone = _load_prequant_backbone(repo_dir, args, spec, default_dtype, components_quantized)
+
+    vae_cls = _resolve_diffusers_class(spec.vae_class)
+    if vae_cls is None:
+        raise RuntimeError(f"diffusers has no VAE class {spec.vae_class!r} (base {spec.id!r})")
+    vae = vae_cls.from_pretrained(repo_dir, subfolder="vae", torch_dtype=vae_dtype)
+
+    scheduler = _load_prequant_scheduler(repo_dir, spec)
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(repo_dir, subfolder="tokenizer")
+    text_encoder = _load_prequant_text_encoder(args, spec, default_dtype, components_quantized)
+
+    pipeline_cls = _resolve_diffusers_class(spec.pipeline_class)
+    if pipeline_cls is None:
+        raise RuntimeError(
+            f"diffusers has no pipeline class {spec.pipeline_class!r} (base {spec.id!r})"
+        )
+    pipe = pipeline_cls(
+        scheduler=scheduler,
+        vae=vae,
+        text_encoder=text_encoder,
+        tokenizer=tokenizer,
+        **{spec.backbone_attr: backbone},
+    )
+    return pipe, components_quantized
+
+
 def _prepare_kbit_backbone(args, model: DiffusersTrainingModel) -> None:
     """QLoRA gradient-checkpointing ownership: a k-bit backbone needs gradient
     checkpointing, and train_diffusers.py must skip
@@ -750,12 +980,15 @@ def _prepare_kbit_backbone(args, model: DiffusersTrainingModel) -> None:
     upcast, which it performs without touching embeddings once gradient
     checkpointing is left to us.
     """
-    backend, _ = quant_backend(getattr(args, "backbone_quantization", "none"))
+    backbone_q = (
+        model.components_quantized.get(model.spec.backbone_attr)
+        or getattr(args, "backbone_quantization", "none")
+    )
+    backend, _ = quant_backend(backbone_q)
     if backend == "none":
         return
 
-    if getattr(args, "gradient_checkpointing", False) and \
-            hasattr(model.backbone, "enable_gradient_checkpointing"):
+    if hasattr(model.backbone, "enable_gradient_checkpointing"):
         model.backbone.enable_gradient_checkpointing()
 
     if backend == "bnb":

@@ -38,6 +38,7 @@ from model.diffusers_training_model import (
     DiffusersTrainingModel,
     _build_quant_mapping,
     _detect_adapter_prefix,
+    _detect_prequantized,
     _is_dispatched,
     _split_adapter_path,
     load_diffusers_model,
@@ -800,6 +801,163 @@ class TestApplyLoRAConfig(unittest.TestCase):
         )
         cfg = backbone.peft_config["lora2"]
         self.assertEqual(set(cfg.target_modules), {"to_q"})
+
+
+# ---------------------------------------------------------------------------
+# Pre-quantized MLX-affine loader (bd EveryDream2trainer-8pz / uy8)
+# ---------------------------------------------------------------------------
+
+def _pack_mlx_affine_u32(weight: torch.Tensor, group_size: int = 32):
+    """Pack a 2-D float weight [out, in] into MLX U32 codes + F32 scales/biases."""
+    out_f, in_f = weight.shape
+    assert in_f % 4 == 0 and in_f % group_size == 0
+    groups = in_f // group_size
+    w_g = weight.float().reshape(out_f, groups, group_size)
+    biases = w_g.min(dim=-1).values
+    span = (w_g.max(dim=-1).values - biases).clamp(min=1e-6)
+    scales = span / 255.0
+    q = ((w_g - biases.unsqueeze(-1)) / scales.unsqueeze(-1)).round().clamp(0, 255).to(torch.uint8)
+    packed = q.reshape(out_f, in_f).contiguous().view(torch.int32)
+    return packed, scales.contiguous(), biases.contiguous()
+
+
+def _make_prequant_zimage_repo(root_dir: str) -> None:
+    """Create a minimal zero-download MLX-affine Z-Image repo fixture on disk."""
+    from diffusers import ZImageTransformer2DModel
+
+    tr_dir = os.path.join(root_dir, "transformer")
+    os.makedirs(tr_dir, exist_ok=True)
+    sched_dir = os.path.join(root_dir, "scheduler")
+    os.makedirs(sched_dir, exist_ok=True)
+
+    tiny = ZImageTransformer2DModel(
+        all_patch_size=(2,), all_f_patch_size=(1,),
+        in_channels=16, dim=64, n_layers=1, n_refiner_layers=1,
+        n_heads=4, n_kv_heads=4, norm_eps=1e-5, qk_norm=True,
+        cap_feat_dim=64, axes_dims=[8, 4, 4], axes_lens=[128, 32, 32],
+    )
+    tiny.save_config(tr_dir)
+
+    tensors = {}
+    layers_meta = []
+    for name, param in tiny.state_dict().items():
+        if name.endswith(".weight") and param.ndim == 2 and param.shape[1] >= 32 and param.shape[1] % 32 == 0:
+            stem = name[: -len(".weight")]
+            packed, scales, biases = _pack_mlx_affine_u32(param.data, group_size=32)
+            tensors[name] = packed
+            tensors[f"{stem}.scales"] = scales
+            tensors[f"{stem}.biases"] = biases
+            layers_meta.append({"name": stem, "bits": 8, "group_size": 32, "mode": "affine"})
+        else:
+            tensors[name] = param.data.float().contiguous()
+    save_file(tensors, os.path.join(tr_dir, "model-00001-of-00001.safetensors"))
+
+    with open(os.path.join(root_dir, "quantization.json"), "w", encoding="utf-8") as f:
+        json.dump({"layers": layers_meta}, f)
+
+    FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000).save_config(sched_dir)
+
+
+class TestPrequantizedLoader(unittest.TestCase):
+    def test_detect_prequantized_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(_detect_prequantized(tmp))
+
+            qpath = os.path.join(tmp, "quantization.json")
+            with open(qpath, "w", encoding="utf-8") as f:
+                json.dump({"layers": [{"name": "a", "mode": "affine", "bits": 8}]}, f)
+            self.assertEqual(_detect_prequantized(tmp), "mlx_affine")
+
+            with open(qpath, "w", encoding="utf-8") as f:
+                json.dump({"mode": "affine"}, f)
+            self.assertEqual(_detect_prequantized(tmp), "mlx_affine")
+
+            with open(qpath, "w", encoding="utf-8") as f:
+                json.dump({"layers": [{"name": "a", "mode": "fp8"}]}, f)
+            self.assertIsNone(_detect_prequantized(tmp))
+
+    def _load_fake_zimage(self, tmp: str, **arg_overrides):
+        from diffusers import AutoencoderKL
+        from model.bases import TRAIN_BASE_SPECS
+        import transformers
+
+        spec = TRAIN_BASE_SPECS["zimage"]
+        args = base_args(model_id=tmp, **arg_overrides)
+        fake_te = _FakeTextEncoder()
+        fake_vae = _FakeVae()
+        fake_vae.config.block_out_channels = (128, 256)
+        class _FakeTok:
+            pass
+        fake_tok = _FakeTok()
+
+        with mock.patch.object(AutoencoderKL, "from_pretrained", return_value=fake_vae), \
+             mock.patch.object(transformers.AutoTokenizer, "from_pretrained", return_value=fake_tok), \
+             mock.patch.object(transformers.AutoModel, "from_pretrained", return_value=fake_te) as te_mock:
+            model = load_diffusers_model(args, spec)
+        return model, te_mock
+
+    def test_prequant_dense_bf16_strict_load_and_finite_forward(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _make_prequant_zimage_repo(tmp)
+            model, te_mock = self._load_fake_zimage(tmp)
+
+        self.assertEqual(model.components_quantized, {})
+        self.assertFalse(model.is_kbit_prepared)
+        self.assertEqual(te_mock.call_args.args[0], "Tongyi-MAI/Z-Image-Turbo")
+        self.assertEqual(te_mock.call_args.kwargs["subfolder"], "text_encoder")
+        self.assertEqual(te_mock.call_args.kwargs["dtype"], torch.bfloat16)
+
+        self.assertFalse(any(p.is_meta for p in model.backbone.parameters()))
+        self.assertFalse(any(b.is_meta for b in model.backbone.buffers()))
+        x = [torch.randn(16, 1, 8, 8, dtype=torch.bfloat16)]
+        t = torch.tensor([0.5], dtype=torch.bfloat16)
+        cap = [torch.randn(4, 64, dtype=torch.bfloat16)]
+        out = model.backbone(x, t, cap)[0][0]
+        self.assertTrue(torch.isfinite(out).all())
+
+    def test_prequant_torchao_int8_lora_and_te_fallback(self):
+        from torchao.quantization import Int8Tensor
+        from transformers import TorchAoConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _make_prequant_zimage_repo(tmp)
+            model, te_mock = self._load_fake_zimage(
+                tmp,
+                backbone_quantization="torchao_int8",
+                te_quantization="torchao_int8",
+                lora=True,
+                gradient_checkpointing=False,
+            )
+
+        self.assertEqual(
+            model.components_quantized,
+            {"transformer": "torchao_int8", "text_encoder": "torchao_int8"},
+        )
+        self.assertTrue(model.is_kbit_prepared)
+        self.assertIsInstance(te_mock.call_args.kwargs["quantization_config"], TorchAoConfig)
+        self.assertEqual(te_mock.call_args.kwargs["device_map"], "balanced")
+        self.assertIsInstance(
+            model.backbone.layers[0].attention.to_q.base_layer.weight,
+            Int8Tensor,
+        )
+
+        x = [torch.randn(16, 1, 8, 8, dtype=torch.bfloat16, requires_grad=True)]
+        t = torch.tensor([0.5], dtype=torch.bfloat16)
+        cap = [torch.randn(4, 64, dtype=torch.bfloat16)]
+        out = model.backbone(x, t, cap)[0][0]
+        self.assertTrue(torch.isfinite(out).all())
+        out.sum().backward()
+        grads = [p.grad for p in model.backbone.parameters() if p.requires_grad and p.grad is not None]
+        self.assertGreater(len(grads), 0)
+        self.assertTrue(all(torch.isfinite(g).all() for g in grads))
+
+    def test_prequant_rejects_bnb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _make_prequant_zimage_repo(tmp)
+            with self.assertRaises(ValueError) as ctx:
+                self._load_fake_zimage(tmp, backbone_quantization="bnb_int4", lora=True)
+        self.assertIn("mlx_affine", str(ctx.exception))
+        self.assertIn("transformer", str(ctx.exception))
 
 
 if __name__ == "__main__":

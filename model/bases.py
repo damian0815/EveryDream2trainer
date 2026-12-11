@@ -108,6 +108,7 @@ class TrainBaseSpec:
     reinit_scheduler: bool = False                 # rebuild scheduler from its config after load
     default_vae_tiling: bool = True                # best-effort VAE tiling unless explicitly disabled
     load_error_hint: str | None = None             # extra guidance appended to every load failure
+    prequant_te_fallback: str | None = None        # canonical HF repo whose text_encoder is used when the checkpoint repo arrives MLX-affine pre-quantized (bd 8pz v1: that repo's text_encoder/*.safetensors hold quant triples transformers cannot ingest; v2 retires this)
 
     # ── latent/loss config (optional knobs) ──────────────────────────
     is_video: bool = False
@@ -169,6 +170,7 @@ TRAIN_BASE_SPECS: dict[str, TrainBaseSpec] = {
             "fp32 transformer + 8 GB Qwen3-4B encoder, so allow ~32 GB system RAM "
             "during the quantized load."
         ),
+        prequant_te_fallback="Tongyi-MAI/Z-Image-Turbo",
     ),
     # ── Krea 2 (krea/Krea-2-Raw) ───────────────────────────────────────
     # ~13.1B single-stream MMDiT (dim 6144, 28 blocks, GQA 48q/12kv heads,
