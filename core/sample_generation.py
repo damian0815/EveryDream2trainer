@@ -26,7 +26,8 @@ from core.lora import lora_ema_inplace_swap
 from model.training_model import get_use_ema_decay_training
 from utils.inference_context import inference_guard
 from utils.isolate_rng import isolate_rng
-from utils.model_offload import unload_model_for_pause, reload_model_for_resume
+from utils.model_offload import (aux_staged_for_sampling, reload_model_for_resume,
+                                 unload_model_for_pause)
 
 
 def _unwrap(m):
@@ -158,10 +159,18 @@ def generate_samples(
                 pipe = pipe.to(device)
             return pipe
 
-        def _sample(pipe, subdir: str):
+        def _sample(pipe, subdir: str, tiling=None):
             """One generate pass with VAE-tiling handled per spec (modern) or
-            not at all (legacy), under a disabled training adapter."""
-            with _training_adapter_guard(model), _spec_vae_tiling(pipe, spec):
+            not at all (legacy), under a disabled training adapter, with the
+            CPU-offloaded helpers staged on-device for the duration.
+
+            *tiling* is the tiling context factory (``(pipe, spec)``); it defaults to
+            the spec-gated one and the EMA-LoRA pass swaps in the historical
+            always-tils-if-possible variant.
+            """
+            tiling = tiling or _spec_vae_tiling
+            with _training_adapter_guard(model), tiling(pipe, spec), \
+                    aux_staged_for_sampling(model, device):
                 sample_generator.generate_samples(
                     pipe, global_step,
                     extra_info="", samples_subdir=subdir,
@@ -238,15 +247,7 @@ def generate_samples(
                         # Historical behavior: this pass tiles whenever the VAE
                         # supports it (legacy included), gated by the spec for
                         # modern bases.
-                        with _training_adapter_guard(model), _any_vae_tiling(pipe, spec):
-                            sample_generator.generate_samples(
-                                pipe, global_step,
-                                extra_info="", samples_subdir="samples-ema",
-                                project_name=_project_name(),
-                                log_time=log_time,
-                                external_model_key=external_model_key,
-                                external_model_save_path=external_model_save_path,
-                            )
+                        _sample(pipe, "samples-ema", tiling=_any_vae_tiling)
                     del pipe
                     torch.cuda.empty_cache()
 

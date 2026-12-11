@@ -90,8 +90,9 @@ with batch and the step is the dominant cost.
 ## Results — Z-Image-Turbo on a 16 GB consumer card (2026-12-11, bd at0)
 
 Weights: upstream **`Tongyi-MAI/Z-Image-Turbo`** (fp32 checkpoint), quantized at
-load time by the pipeline-level quantizer — NOT the pre-quantized
-`mzbac/Z-Image-Turbo-8bit` repo (loading those is bd 8pz, still open).
+load time by the pipeline-level quantizer — not the pre-quantized
+`mzbac/Z-Image-Turbo-8bit` repo, which is compared against it in the next section
+(bd 8pz landed 2026-12-11; see doc/PREQUANT_MLX_AFFINE.md).
 
 Measured on **RTX 5060 Ti** (15 850 MiB, sm_120), container with **15 GB system
 RAM** + 8 GB swap. Stack: torch 2.15.0, diffusers 0.42.1, transformers 5.22.1,
@@ -119,6 +120,49 @@ system RAM. Expect slow text encoding and prompt-embedding caching to matter.
 Steps 0–2 report an identical loss (0.60796) **by design**: the probe reuses the
 same latents/noise/timesteps and never takes an optimizer step — it measures
 VRAM of the fwd+bwd seam, not convergence.
+
+## Pre-quantized repo vs quantize-on-load, same box (2026-12-11, bd 8pz / 1qe)
+
+`mzbac/Z-Image-Turbo-8bit` (MLX-affine int8, loaded through
+`model/mlx_affine.py`) against the dense `Tongyi-MAI/Z-Image-Turbo` rows above.
+Identical flags: `--backbone-quantization torchao_int8 --te-quantization
+torchao_int8 --resolution 1024 --rank 16 --steps 3`, gradient checkpointing on,
+fresh process each.
+
+| Peak reserved | pre-quantized `mzbac` | dense `Tongyi-MAI` |
+|---|---|---|
+| load wall time | **136 s** (7.7 GB) | **203 s** (33 GB) |
+| after_load | 10 392 | 6 544 |
+| text_encode | 10 468 | 6 996 |
+| vae_encode | 11 948 | 7 870 |
+| **first step / steady** | **12 948** | **8 810** |
+| backbone census | 276 `Int8Tensor` | 276 `Int8Tensor` |
+| text encoder devices | `cuda:0` | `meta` |
+
+What this says, and what it does not:
+
+1. **The quantization is the same.** Backbone censuses match tensor-for-tensor;
+   dequantizing the repo and re-quantizing with torchao costs nothing measurable in
+   VRAM or loss (probe loss 0.61112, finite; weight fidelity vs dense is 0.5 % rel L2
+   — doc/PREQUANT_MLX_AFFINE.md).
+2. **The 4.1 GiB difference is text-encoder placement, not the checkpoint.** The
+   dense route goes through diffusers' pipeline quantizer, which on 15 GB RAM takes
+   the CPU-offload branch (`devices=['meta']`). The pre-quantized route loads the
+   fallback encoder standalone with `device_map="balanced"`, which puts Qwen3 on the
+   GPU. Both fit 16 GB at batch 1; the pre-quantized route has 2.6 GiB left instead
+   of 6.7, so re-measure before pushing batch ≥2.
+3. **What it buys is the download and the load pass**: 7.7 GB instead of 33 GB,
+   136 s instead of 203 s, and no dependency on the bf16 weights existing locally.
+4. **What it costs is host RAM**: ~13.6 GiB peak resident during the dequant spike
+   (bf16 materialization before quantization), which is a hard floor on small-RAM
+   hosts. v2 (bd 8pz.72x) removes it.
+
+Probe note: `scripts/qlora_vram_probe.py` now stages the text encoder and VAE with
+`model.load_textenc_to_device` / `load_vae_to_device` before those stages, mirroring
+`train_diffusers.py`. The pre-quantized loader places only the backbone on-device, so
+without staging the probe hit "Input type (CUDABFloat16Type) and weight type
+(CPUBFloat16Type)". Rows measured before this change are unaffected (the dense
+pipeline path already left those components placed).
 
 ### The bitsandbytes int4 text-encoder crash (box-RAM-limited, not an ED2 bug)
 

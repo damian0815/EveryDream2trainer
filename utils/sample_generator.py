@@ -4,9 +4,11 @@ import math
 import os.path
 from dataclasses import dataclass
 import random
+import re
 from typing import Generator, Callable, Any
 from datetime import datetime
 import gc
+import inspect
 import sys
 
 from core.log import setup_local_logger
@@ -140,6 +142,21 @@ def _pipeline_has_quantized_components(pipe) -> bool:
     return False
 
 
+def _call_parameters(pipe):
+    """Keyword names ``type(pipe).__call__`` accepts.
+
+    Returns None when the signature is variadic (accept anything) or unreadable,
+    so callers pass their full set rather than silently dropping conditioning.
+    """
+    try:
+        params = inspect.signature(type(pipe).__call__).parameters
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return None
+    return set(params)
+
+
 class SampleGenerator:
     seed: int
     default_resolution: int
@@ -185,7 +202,11 @@ class SampleGenerator:
         self.batch_size = batch_size
         self.config_file_path = config_file_path
         self.use_xformers = use_xformers
+        # use_compel is the legacy SD/SDXL switch (train.py --use_compel). Modern
+        # spec-driven bases never take it: their pipelines self-condition, and the
+        # flag set here is overridden per pipe in create_inference_pipe().
         self.use_compel = True
+        self.self_conditioning_pipe = False
         self.show_progress_bars = True
         self.generate_pretrain_samples = False
         self.generate_end_samples = True  # end-of-run generation; JSON key can disable (bd g12.3). Default True = shipped behavior.
@@ -382,7 +403,7 @@ class SampleGenerator:
         # ── Local regular samples ──
         if pipe is not None:
             sample_index = 0
-            with autocast('cuda', enabled=type(pipe) not in (SanaPipeline, SanaVideoPipeline)):
+            with autocast('cuda', enabled=self._use_autocast(pipe)):
                 try:
                     batch: list[SampleRequest]
                     def sample_compatibility_test(a: SampleRequest, b: SampleRequest) -> bool:
@@ -393,11 +414,15 @@ class SampleGenerator:
                                       desc=f"{Fore.YELLOW}Image samples (batches of {self.batch_size}){Style.RESET_ALL}")
                     if self.use_penultimate_clip_layer:
                         print(f"{Fore.YELLOW}Warning: use_penultimate_clip_layer ignored in samples{Style.RESET_ALL}")
-                    if type(pipe) in (StableDiffusionXLPipeline, SanaPipeline, SanaVideoPipeline):
-                        print(f"{type(pipe).__name__} -> no Compel")
-                        compel = None
+                    compel = self._compel_for(pipe)
+                    # Constant per call: video pipelines take a frame count, image
+                    # pipelines a per-prompt count.
+                    if self.is_video:
+                        video_kwargs = dict(frames=self.video_frames)
+                        image_kwargs = {}
                     else:
-                        compel = CompelForSD(pipe)
+                        video_kwargs = {}
+                        image_kwargs = dict(num_images_per_prompt=1)
                     for batch in batches:
                         if check_semaphore_file_and_unlink(_INTERRUPT_SAMPLES_SEMAPHORE_FILE):
                             print("sample generation interrupted")
@@ -426,13 +451,6 @@ class SampleGenerator:
                                 (prompts, negative_prompts) if conditioning is None else (None, None)
                             )
 
-                            if self.is_video:
-                                video_kwargs = dict(frames=self.video_frames)
-                                image_kwargs = {}
-                            else:
-                                video_kwargs = {}
-                                image_kwargs = dict(num_images_per_prompt=1)
-
                             if isinstance(pipe.scheduler, SDPipelineInferenceFlowMatchEulerDiscreteScheduler) and pipe.scheduler.config.use_dynamic_shifting:
                                 image_pixel_count = size[0] * size[1]
                                 # for linear shift, we go from 1 to 3 over 1 megapixel
@@ -440,35 +458,17 @@ class SampleGenerator:
                                 shift = 1.0 + 0.5 * (image_pixel_count / 1024 ** 2)
                                 pipe.scheduler.set_shift(shift)
 
-                            extra_kwargs = dict(
-                                use_resolution_binning=False
-                            ) if isinstance(pipe, (SanaPipeline, SanaVideoPipeline)) else dict(
+                            pipe_kwargs = self._call_kwargs(
+                                pipe, size=size,
+                                video_kwargs=video_kwargs,
+                                image_kwargs=image_kwargs,
+                                embeds=embeds,
                                 pooled_prompt_embeds=pooled_prompt_embeds,
-                                negative_pooled_prompt_embeds=negative_pooled_embeds,
-                                guidance_rescale=self.guidance_rescale
-                            )
-
-                            if isinstance(pipe, (SanaPipeline, SanaVideoPipeline)):
-                                width = round(size[0] / 32) * 32
-                                height = round(size[1] / 32) * 32
-                            else:
-                                width = size[0]
-                                height = size[1]
-
-                            pipe_kwargs = dict(
-                                prompt=prompt,
-                                prompt_embeds=embeds,
-                                negative_prompt=negative_prompt,
-                                negative_prompt_embeds=negative_embeds,
+                                negative_embeds=negative_embeds,
+                                negative_pooled_embeds=negative_pooled_embeds,
+                                prompt=prompt, negative_prompt=negative_prompt,
                                 num_inference_steps=self.num_inference_steps,
-                                guidance_scale=cfg,
-                                generator=generators,
-                                width=width,
-                                height=height,
-                                **image_kwargs,
-                                **extra_kwargs,
-                                **video_kwargs,
-                            )
+                                cfg=cfg, generators=generators)
 
                             if self.is_video:
                                 output = pipe(**pipe_kwargs)
@@ -632,6 +632,7 @@ class SampleGenerator:
             pipe = model_being_trained.build_ema_inference_pipeline(scheduler=scheduler)
         else:
             pipe = model_being_trained.build_inference_pipeline(scheduler=scheduler)
+        self.self_conditioning_pipe = getattr(model_being_trained, "spec", None) is not None
         if self.use_xformers:
             pipe.enable_xformers_memory_efficient_attention()
         # Quantized components (e.g. bitsandbytes 8-bit) have accelerate dispatch hooks
@@ -639,6 +640,91 @@ class SampleGenerator:
         if not _pipeline_has_quantized_components(pipe):
             pipe = pipe.to(model_being_trained.device)
         return pipe
+
+    # ---- Per-pipeline call conventions --------------------------------------
+    # Which conditioning convention applies is a property of the MODEL, and the
+    # model is in hand at pipe-build time (above), so the flag is recorded there
+    # and these helpers only read it.
+
+    def _use_autocast(self, pipe) -> bool:
+        """Whether to wrap sampling in fp16 CUDA autocast.
+
+        A spec-driven base is loaded at its dtype policy (bf16 today) and may carry
+        a quantized backbone, so autocast adds nothing except a float16 that no
+        module owns: Z-Image sampling died in the VAE decoder with "Input type
+        (c10::Half) and bias type (c10::BFloat16)" (bd EveryDream2trainer-1qe),
+        because diffusers hands the VAE bf16 latents and autocast casts the
+        activations to fp16 underneath it. Sana was already excluded for this
+        reason; this generalizes the rule to every model that declares a spec.
+        """
+        if self.self_conditioning_pipe:
+            return False
+        return type(pipe) not in (SanaPipeline, SanaVideoPipeline)
+
+    def _compel_for(self, pipe):
+        """The prompt enhancer for *pipe*, or None when the pipeline self-conditions.
+
+        Compel is an SD/SDXL-era encoder: it tokenizes with the pipeline tokenizer
+        and expects CLIP-style pooled output. Pointed at Z-Image's Qwen3 (chat
+        template, penultimate hidden state) or Krea 2's VL encoder it produces
+        embeds the transformer was never trained on, so those pipelines must encode
+        their own prompts. The explicit class list is kept for StableDiffusionXLPipeline
+        (no Compel path exists for it) and the Sana pipelines, whose model predates
+        the spec registry and therefore never sets the flag.
+        """
+        if self.self_conditioning_pipe or type(pipe) in (StableDiffusionXLPipeline,
+                                                          SanaPipeline, SanaVideoPipeline):
+            print(f"{type(pipe).__name__} -> no Compel")
+            return None
+        return CompelForSD(pipe)
+
+    def _call_kwargs(self, pipe, *, size, video_kwargs, image_kwargs, embeds,
+                     pooled_prompt_embeds, negative_embeds, negative_pooled_embeds,
+                     prompt, negative_prompt, num_inference_steps, cfg, generators):
+        """The keyword set this specific pipeline accepts for one call.
+
+        Diffusers pipelines declare explicit signatures, so a keyword they do not
+        list is a TypeError — and generate_samples() swallows exceptions, which is
+        how a Z-Image run silently ends up with no sample images. Two families of
+        legacy extras are filtered against ``__call__`` itself rather than a class
+        list, because the modern bases disagree among themselves: SD3-style pooled
+        conditioning does not exist on Z-Image, and ``use_resolution_binning`` is
+        Sana-only.
+        """
+        if isinstance(pipe, (SanaPipeline, SanaVideoPipeline)):
+            # Sana's VAE downscales by 32: a non-multiple size silently crops.
+            width, height = round(size[0] / 32) * 32, round(size[1] / 32) * 32
+            extras = dict(use_resolution_binning=False)
+        else:
+            width, height = size[0], size[1]
+            extras = dict(
+                pooled_prompt_embeds=pooled_prompt_embeds,
+                negative_pooled_prompt_embeds=negative_pooled_embeds,
+                guidance_rescale=self.guidance_rescale,
+            )
+        wanted = {
+            "prompt": prompt,
+            "prompt_embeds": embeds,
+            "negative_prompt": negative_prompt,
+            "negative_prompt_embeds": negative_embeds,
+            "num_inference_steps": num_inference_steps,
+            "guidance_scale": cfg,
+            "generator": generators,
+            "width": width,
+            "height": height,
+            **image_kwargs,
+            **video_kwargs,
+            **extras,
+        }
+        accepted = _call_parameters(pipe)
+        if accepted is None:
+            return wanted                     # variadic __call__ accepts everything
+        dropped = sorted(name for name in wanted if name not in accepted)
+        for name in dropped:
+            wanted.pop(name)
+        if dropped:
+            print(f" * {type(pipe).__name__}: dropped unsupported sample kwargs {dropped}")
+        return wanted
 
     @torch.no_grad()
     def create_ema_inference_pipe(self, model_being_trained: TrainingModel, diffusers_scheduler_config,
@@ -661,6 +747,7 @@ class SampleGenerator:
         pipe = model_being_trained.build_ema_inference_pipeline(scheduler=scheduler)
         if pipe is None:
             return None
+        self.self_conditioning_pipe = getattr(model_being_trained, "spec", None) is not None
         if self.use_xformers:
             pipe.enable_xformers_memory_efficient_attention()
         return pipe

@@ -226,6 +226,13 @@ def probe(cfg) -> None:
         # 2. Text conditioning (real encoder pass — this is where a resident
         #    Qwen encoder shows up in the peak).
         stage = "text_encode"
+        # Stage components the way the driver does, not the way the loader left
+        # them: train_diffusers.py brackets each use with
+        # model.load_textenc_to_device / load_vae_to_device, because a loader is
+        # free to park a component wherever it likes (the pre-quantized branch
+        # places only the backbone; the VAE stays on CPU). Skipping this measures
+        # a pipeline the driver never actually runs — and dies in the conv.
+        model.load_textenc_to_device(torch.device("cuda"))
         captions = [cfg.caption] * cfg.batch_size
         with torch.no_grad():
             cond = encode_conditioning(model, captions, torch.device("cuda"))
@@ -243,6 +250,7 @@ def probe(cfg) -> None:
 
         # 3. VAE encode (exercises spec.latent_norm_kind on the real VAE config).
         stage = "vae_encode"
+        model.load_vae_to_device(torch.device("cuda"))
         pixels = torch.rand(cfg.batch_size, 3, cfg.resolution, cfg.resolution,
                             device="cuda") * 2 - 1
         with torch.no_grad():

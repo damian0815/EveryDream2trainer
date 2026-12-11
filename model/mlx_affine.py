@@ -37,10 +37,12 @@ from typing import Any
 import torch
 from safetensors.torch import safe_open
 
-#: safetensors materializes a U32 tensor as int32 (torch has no uint32
-#: before 2.16); the MLX packing is identified by this dtype + sibling
-#: .scales/.biases keys.
-_PACKED_DTYPE = torch.int32
+#: safetensors hands back a U32 tensor in whatever 32-bit integer type the torch
+#: build has: modern torch (>= 2.15, measured) has a native ``uint32`` and uses it,
+#: older builds (no ``uint32`` dtype) materialize the same bytes as ``int32``. Both
+#: are the MLX packing; the code order is read from the raw bytes, so the signed
+#: view needs no conversion, only a reinterpretation.
+_PACKED_DTYPES = (torch.int32, torch.uint32)
 
 
 def unpack_u32_to_uint8(packed: torch.Tensor) -> torch.Tensor:
@@ -52,17 +54,22 @@ def unpack_u32_to_uint8(packed: torch.Tensor) -> torch.Tensor:
     no endianness fixup is needed here (asserted by tests).
 
     Args:
-        packed: contiguous 2-D int32 tensor (as produced by safetensors for
-            a U32 tensor).
+        packed: contiguous 2-D uint32 or int32 tensor (safetensors picks the
+            signed or unsigned view of the same U32 storage depending on the
+            torch build — see :data:`_PACKED_DTYPES`).
 
     Returns:
         uint8 tensor ``[out, packed.shape[1] * 4]``.
     """
     if packed.ndim != 2:
         raise ValueError(f"expected a 2-D packed weight, got shape {tuple(packed.shape)}")
-    if packed.dtype != _PACKED_DTYPE:
+    if packed.dtype == torch.uint32:
+        # Reinterpretation, not conversion: same bytes, signed view, so the
+        # uint8 path below has one implementation for both torch generations.
+        packed = packed.view(torch.int32)
+    elif packed.dtype != torch.int32:
         raise ValueError(
-            f"expected an int32-viewed uint32 tensor (MLX U32 packing), got {packed.dtype}")
+            f"expected a uint32 or int32-viewed tensor (MLX U32 packing), got {packed.dtype}")
     return packed.contiguous().view(torch.uint8).reshape(packed.shape[0], -1)
 
 

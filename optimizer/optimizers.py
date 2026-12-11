@@ -124,6 +124,28 @@ class LRSteering:
 
 
 
+#: storage classes that ARE the value they represent — everything else a
+#: ``parameters()`` walk can hit is a quantized or packed view.
+_PLAIN_WEIGHT_TYPES = (torch.Tensor, torch.nn.Parameter)
+
+
+def _is_opaque_weight(param) -> bool:
+    """True when a parameter's stored form is not the value it represents.
+
+    Covers both quantizers without importing either: a torchao weight is a Tensor
+    *subclass* (``Int8Tensor``/``Float8Tensor``) whose ops torchao has not
+    implemented, and a bitsandbytes weight is a plain codes tensor with its real
+    shape/offsets parked in ``quant_state``.
+
+    ``type()`` membership rather than ``isinstance``: ``nn.Parameter`` IS a Tensor
+    subclass, so isinstance would classify every ordinary trainable weight as
+    quantized and silently zero out the norm curves.
+    """
+    if getattr(param, "quant_state", None) is not None:      # bitsandbytes
+        return True
+    return type(param) not in _PLAIN_WEIGHT_TYPES
+
+
 class EveryDreamOptimizer:
     """
     Wrapper to manage optimizers
@@ -160,6 +182,7 @@ class EveryDreamOptimizer:
         self.text_encoder_2 = model.text_encoder_2
         self.log_writer = log_writer
         self._opt_log_max: dict[str, float] = {}
+        self._opaque_weights_noted = False
         self._steps_since_optimizer = 0
         self.te_config, self.base_config = self.get_final_optimizer_configs(
             args, optimizer_config
@@ -374,11 +397,38 @@ class EveryDreamOptimizer:
 
     def _get_norm(self, parameters: Generator, param_type):
         total_norm = 0
+        skipped = False
         for p in parameters:
+            if _is_opaque_weight(p):
+                skipped = True
+                continue
             param = param_type(p)
             total_norm += self._calculate_norm(param, p)
+        if skipped:
+            self._note_opaque_weights()
         total_norm = total_norm ** (1.0 / 2)
         return total_norm
+
+    def _note_opaque_weights(self):
+        """One-time explanation for weights left out of the norm curves.
+
+        QLoRA runs (bd EveryDream2trainer-1qe): the backbone arrives as torchao
+        tensor subclasses or bitsandbytes packed codes. ``Int8Tensor.norm()`` is a
+        hard ``NotImplementedError`` (aten.linalg_vector_norm has no torchao
+        dispatch) and a bnb code tensor's norm would be a meaningless finite
+        number, so neither is measurable as stored. Nothing is lost: a QLoRA
+        backbone is frozen, so its weight norm is a constant, while the LoRA
+        deltas and gradients that actually train are plain tensors and stay logged.
+        """
+        if self._opaque_weights_noted:
+            return
+        self._opaque_weights_noted = True
+        logging.info(
+            f" {Fore.YELLOW}* Weight-norm logging skips quantized backbone weights "
+            f"(torchao/bnb storage has no readable norm; the frozen base is "
+            f"constant anyway). LoRA weight and gradient norms are logged as usual."
+            f"{Style.RESET_ALL}"
+        )
 
     def _calculate_norm(self, param, p):
         if param is not None:

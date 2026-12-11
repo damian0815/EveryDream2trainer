@@ -125,9 +125,20 @@ class SDPipelineInferenceFlowMatchEulerDiscreteScheduler(FlowMatchEulerDiscreteS
         self,
         num_inference_steps: Optional[int]=None,
         device: Union[str, torch.device] = None,
+        sigmas: Optional[list[float]] = None,
+        mu: Optional[float] = None,
+        timesteps: Optional[list[float]] = None,
         **kwargs
     ):
-        if self.config.use_dynamic_shifting and 'mu' not in kwargs:
-            kwargs['mu'] = self.shift
-        super().set_timesteps(num_inference_steps=num_inference_steps, device=device, **kwargs)
+        """Named parameters, not a bare ``**kwargs``, because diffusers'
+        ``retrieve_timesteps()`` introspects this signature to decide whether the
+        scheduler supports a custom ``sigmas`` schedule. A catch-all reads as
+        "unsupported", so every pipeline that computes its own sigmas — Z-Image
+        among them — died before the first denoising step (bd 1qe). ``**kwargs``
+        stays for scheduler variants that take extra arguments (Flux's ``seq_len``).
+        """
+        if self.config.use_dynamic_shifting and mu is None:
+            mu = self.shift
+        super().set_timesteps(num_inference_steps=num_inference_steps, device=device,
+                              sigmas=sigmas, mu=mu, timesteps=timesteps, **kwargs)
         #print(f'timesteps ({num_inference_steps}):', self.timesteps)

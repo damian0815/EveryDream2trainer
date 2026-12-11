@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import safe_open, save_file
 
 from model.mlx_affine import (
     dequant_affine,
@@ -77,6 +77,15 @@ class TestUnpackU32(unittest.TestCase):
         packed = pack_uint8_to_u32(torch.zeros(64, 3840, dtype=torch.uint8))
         self.assertEqual(tuple(packed.shape), (64, 960))
         self.assertEqual(tuple(unpack_u32_to_uint8(packed).shape), (64, 3840))
+
+    def test_uint32_input_matches_the_int32_view(self):
+        """Same bytes, same codes: the uint32 a modern torch reads out of a U32
+        shard must unpack identically to the int32 an older one reads."""
+        if not hasattr(torch, "uint32"):
+            self.skipTest("this torch build has no uint32 dtype")
+        q = torch.tensor([[1, 2, 3, 4, 250, 251, 252, 253]], dtype=torch.uint8)
+        packed = pack_uint8_to_u32(q)
+        self.assertTrue(torch.equal(unpack_u32_to_uint8(packed.view(torch.uint32)), q))
 
 
 class TestDequantAffine(unittest.TestCase):
@@ -176,6 +185,30 @@ class TestLoadPrequantDir(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(FileNotFoundError):
                 load_prequant_safetensors_dir(d)
+
+    def test_u32_stored_weight_loads(self):
+        """The repo format stores the packing as U32, and modern torch hands that
+        back as a native ``uint32`` tensor (older torch gives ``int32``). Fixtures
+        that only ever write int32 cannot see the difference — the first real box
+        run died on it (bd EveryDream2trainer-1qe), so this one goes through
+        ``save_file`` to get a genuine U32 header.
+        """
+        if not hasattr(torch, "uint32"):
+            self.skipTest("this torch build has no uint32 dtype")
+        torch.manual_seed(3)
+        w = torch.randn(8, 64) * 0.02
+        q, scales, biases = mlx_affine_quantize(w, group_size=32)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "model-00001-of-00002.safetensors")
+            save_file({"layers.0.attention.to_k.weight": pack_uint8_to_u32(q).view(torch.uint32),
+                       "layers.0.attention.to_k.scales": scales,
+                       "layers.0.attention.to_k.biases": biases}, path)
+            with safe_open(path, framework="pt") as f:
+                self.assertEqual(f.get_slice("layers.0.attention.to_k.weight").get_dtype(), "U32")
+            state = load_prequant_safetensors_dir(d, out_dtype=torch.float32)
+            deq = state["layers.0.attention.to_k.weight"]
+            self.assertEqual(tuple(deq.shape), (8, 64))
+            self.assertLess(((deq - w).norm() / w.norm()).item(), 0.02)
 
 
 if __name__ == "__main__":

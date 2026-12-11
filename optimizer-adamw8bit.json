@@ -1,0 +1,40 @@
+{
+    "doc": {
+        "base": "base optimizer configuration for unet and text encoder",
+        "optimizer": "adamw, adamw8bit, lion",
+        "optimizer_desc": "'adamw8bit' is bitsandbytes 8-bit AdamW (half the moment-state VRAM of 'adamw')",
+        "lr": "learning rate; a CLI/config --lr overrides this and preserves the text-encoder ratio",
+        "lr_scheduler": "'constant' or 'cosine'",
+        "note": "referenced by train_zimage_turbo_qlora.json and train_zimage_prequant.json; --lr wins, so this file is a drop-in for any base that wants 8-bit AdamW",
+        "-----------------": "-----------------",
+        "betas": "exponential decay rates for the moment estimates",
+        "epsilon": "value added to denominator for numerical stability",
+        "weight_decay": "weight decay (L2 penalty)",
+        "------------------": "-----------------",
+        "unfreeze_last_n_layers": "if not null, freeze all parameters in the text encoder except for the last n layers and the final layer norm"
+    },
+    "base": {
+        "optimizer": "adamw8bit",
+        "lr": 1e-4,
+        "lr_scheduler": "constant",
+        "lr_decay_steps": null,
+        "lr_warmup_steps": null,
+        "betas": [0.9, 0.999],
+        "epsilon": 1e-8,
+        "weight_decay": 0.010
+    },
+    "text_encoder_overrides": {
+        "optimizer": null,
+        "lr": 5e-5,
+        "lr_scheduler": "constant",
+        "lr_decay_steps": null,
+        "lr_warmup_steps": null,
+        "betas": null,
+        "epsilon": null,
+        "weight_decay": null
+    },
+    "text_encoder_freezing": {
+        "unfreeze_last_n_layers": null
+    },
+    "apply_grad_scaler_step_tweaks": false
+}

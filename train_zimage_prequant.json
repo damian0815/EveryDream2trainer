@@ -1,0 +1,23 @@
+{
+  "model_id": "mzbac/Z-Image-Turbo-8bit",
+  "data_root": "examples/cat-toy2/data/cat-toy2",
+  "project_name": "zimage_prequant",
+  "logdir": "logs/zimage_prequant",
+  "resolution": [1024],
+  "batch_size": 1,
+  "optimizer_batch_size": 1,
+  "max_epochs": 1,
+  "save_every_n_epochs": 1,
+  "optimizer_config": "optimizer-adamw8bit.json",
+  "lora": true,
+  "lora_rank": 16,
+  "lora_alpha": 16,
+  "backbone_quantization": "torchao_int8",
+  "te_quantization": "torchao_int8",
+  "training_adapter": "ostris/zimage_turbo_training_adapter",
+  "gradient_checkpointing": true,
+  "offload_text_encoder": false,
+  "offload_vae": true,
+  "sample_prompts": "sample_prompts_zimage.json",
+  "sample_steps": 1
+}

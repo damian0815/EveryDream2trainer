@@ -170,6 +170,14 @@ TRAIN_BASE_SPECS: dict[str, TrainBaseSpec] = {
             "fp32 transformer + 8 GB Qwen3-4B encoder, so allow ~32 GB system RAM "
             "during the quantized load."
         ),
+        # A pre-quantized MLX-affine repo (mzbac/Z-Image-Turbo-8bit) stores its
+        # transformer as U32-packed int8/group-32 triples under
+        # transformer/model-0000N-of-00002.safetensors, with NO diffusers index
+        # file — from_pretrained cannot read it, so model/mlx_affine.py does.
+        # Its text_encoder triples are quantized the same way but transformers
+        # has no ingest hook for them, so v1 takes the encoder from the canonical
+        # repo below: the transformer is the ~7 GB saving. See
+        # doc/PREQUANT_MLX_AFFINE.md.
         prequant_te_fallback="Tongyi-MAI/Z-Image-Turbo",
     ),
     # ── Krea 2 (krea/Krea-2-Raw) ───────────────────────────────────────

@@ -16,6 +16,7 @@ DiffusersTrainingModel aliases ``unet``/``transformer`` to the same backbone:
 falling through would double-move it and overwrite mixed dtypes with
 train_dtype.
 """
+import contextlib
 import gc
 import logging
 
@@ -107,6 +108,71 @@ def _reload_model_for_resume_spec(model, spec, device: torch.device, args=None) 
                 _unwrap(te).gradient_checkpointing_enable()
             if te2 is not None and hasattr(_unwrap(te2), 'gradient_checkpointing_enable'):
                 _unwrap(te2).gradient_checkpointing_enable()
+
+
+# ---------------------------------------------------------------------------
+# Sampling pass: temporarily stage the offloaded helpers on-device
+# ---------------------------------------------------------------------------
+
+#: Pipeline components a sample round needs resident but the training driver is
+#: allowed to park on CPU. The backbone is deliberately absent: it is the one
+#: component sampling cannot substitute, and moving a 6B quantized transformer per
+#: sample round is not what the user asked for.
+_AUX_SAMPLING_ATTRS = ("vae", "text_encoder", "text_encoder_2")
+
+
+def _first_device(module: nn.Module) -> torch.device | None:
+    for param in module.parameters():
+        return param.device
+    return None
+
+
+def _stageable_components(model, target: torch.device):
+    """``(attr, component, current_device)`` for every helper sampling needs
+    resident but the driver has parked elsewhere.
+
+    A component is skipped when it is absent, already on *target*, or under
+    accelerate dispatch — the last because ``.to()`` raises on a hooked module and
+    the hooks already place its weights per forward. The backbone is never in the
+    list (see :data:`_AUX_SAMPLING_ATTRS`).
+    """
+    for attr in _AUX_SAMPLING_ATTRS:
+        component = getattr(model, attr, None)
+        if component is None or _is_dispatched(component):
+            continue
+        current = _first_device(component)
+        if current is None or current.type == target.type:
+            continue
+        yield attr, component, current
+
+
+@contextlib.contextmanager
+def aux_staged_for_sampling(model, device):
+    """Move CPU-parked VAE/text encoders onto *device* for the duration of the block.
+
+    ``--offload_vae`` / ``--offload_text_encoder`` keep those components on CPU
+    between training steps (the driver moves them per step through
+    ``model.load_vae_to_device``), but the modern sample path cannot bulk
+    ``pipe.to(device)`` the pipeline — quantized and accelerate-dispatched
+    components reject ``.to()`` — so nothing brought them back for sampling. The
+    result was a pipeline convolving CUDA latents with CPU weights:
+    "Input type (CUDABFloat16Type) and weight type (CPUBFloat16Type)" on the first
+    pre-quantized Z-Image sample round (bd EveryDream2trainer-1qe).
+
+    Only movable components are staged, and each one returns to its previous device
+    on exit, so offloading keeps its VRAM promise after the samples are written.
+    """
+    target = torch.device(device)
+    staged = [(component, current)
+              for _attr, component, current in _stageable_components(model, target)]
+    for component, _current in staged:
+        component.to(target)
+    try:
+        yield staged
+    finally:
+        for component, original in staged:
+            component.to(original)
+        gc.collect()
 
 
 # ---------------------------------------------------------------------------
