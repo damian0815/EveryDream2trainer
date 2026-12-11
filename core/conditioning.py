@@ -37,7 +37,10 @@ class ConditioningBatch:
     """One batch of text conditioning, uniform across bases.
 
     Fields (shapes: B = batch, N = token/sequence length):
-        embeds       (B, N, C) prompt embeddings (the DiT's conditioning stream)
+        embeds       (B, N, C) prompt embeddings (the DiT's conditioning
+                       stream), or (B, N, L, C) for bases that tap L encoder
+                       layers per token (Krea 2). Dim 1 is always the sequence
+                       axis — that is what cat/trim/pad operate on.
         mask         (B, N)    attention mask (1=keep, 0=pad); None for bases
                                whose transformer needs no mask
         pooled_embeds (B, C)   pooled/clip-style conditioning (SD3/Z-Image-like
@@ -88,6 +91,25 @@ class ConditioningBatch:
     # ---- sequence-length alignment -------------------------------------------
 
     @staticmethod
+    def _pad_seq(t: torch.Tensor, pad: int) -> torch.Tensor:
+        """Zero-pad the **sequence axis (dim 1)** of a conditioning tensor.
+
+        Embeds are 3D ``(B, N, C)`` for most bases but 4D ``(B, N, L, C)`` for
+        Krea 2, which stacks ``num_text_layers`` tapped encoder states per
+        token. A literal ``F.pad(t, (0, 0, 0, pad))`` counts pad-pairs from the
+        *last* dim, so on a 4D tensor it would pad the layer axis instead of the
+        sequence axis — silently turning ``(B, N, 12, D)`` into
+        ``(B, N, 12 + pad, D)``. Deriving the pair list from ``ndim`` keeps one
+        code path correct for both layouts (bd s6t.6)."""
+        if pad <= 0:
+            return t
+        if t.ndim < 3:
+            raise ValueError(
+                f"ConditioningBatch embeds must be at least 3D (B, N, C), got shape {tuple(t.shape)}"
+            )
+        return F.pad(t, (0, 0) * (t.ndim - 2) + (0, pad))
+
+    @staticmethod
     def _trim_to_actual_length(embeds: torch.Tensor, mask: torch.Tensor):
         """Trim embeds (B, N, C) and mask (B, N) to the longest actual sequence
         length in the batch. Ported verbatim from ``train_sana.py`` (bd s6t.3):
@@ -133,7 +155,7 @@ class ConditioningBatch:
         for p in processed:
             n = p.embeds.shape[1]
             if n < max_n:
-                p.embeds = F.pad(p.embeds, (0, 0, 0, max_n - n), value=0.0)
+                p.embeds = cls._pad_seq(p.embeds, max_n - n)
                 if p.mask is not None:
                     p.mask = F.pad(p.mask, (0, max_n - n), value=False)
 
@@ -152,7 +174,7 @@ class ConditioningBatch:
             embeds, mask = p.embeds, p.mask
             if embeds.shape[1] < max_n:
                 pad = max_n - embeds.shape[1]
-                embeds = F.pad(embeds, (0, 0, 0, pad), value=0.0)
+                embeds = cls._pad_seq(embeds, pad)
                 if mask is not None:
                     mask = F.pad(mask, (0, pad), value=False)
             parts.append(
@@ -188,11 +210,13 @@ class ConditioningBatch:
         null_embeds, null_mask = null_cond.embeds, null_cond.mask
         pad_n = self.embeds.shape[1] - null_embeds.shape[1]
         if pad_n > 0:
-            null_embeds = F.pad(null_embeds, (0, 0, 0, pad_n), value=0.0)
+            null_embeds = ConditioningBatch._pad_seq(null_embeds, pad_n)
             if null_mask is not None:
                 null_mask = F.pad(null_mask, (0, pad_n), value=False)
 
-        self.embeds[cd_mask] = null_embeds.expand(n_dropped, -1, -1)
+        # expand over the dropped rows only: null_embeds is (1, N, C) or (1, N, L, C),
+        # so the leading 1 is the only axis being multiplied out.
+        self.embeds[cd_mask] = null_embeds.expand((n_dropped,) + (-1,) * (null_embeds.ndim - 1))
         if self.mask is not None and null_mask is not None:
             self.mask[cd_mask] = null_mask.expand(n_dropped, -1)
         return self
@@ -375,6 +399,70 @@ def _encode_pipeline_prompt(model, captions: list[str], device,
     return ConditioningBatch.cat(batches)
 
 
+def _ragged_to_batch(items: list[torch.Tensor]) -> ConditioningBatch:
+    """Pad a list of unpadded ``(N_i, C)`` embeddings into one
+    ``(B, max_N, C)`` batch with a trailing-pad ``(B, max_N)`` mask.
+
+    The inverse of what the base's forward adapter does before calling its
+    transformer — conditioning stays a plain tensor so it keeps working with
+    the nibbler's dim-0 slicing and the safetensors embedding cache.
+    """
+    if not items:
+        raise ValueError("_ragged_to_batch needs at least one embedding tensor")
+    if any(t.ndim != 2 for t in items):
+        raise ValueError(
+            "Z-Image prompt embeddings must be 2D (tokens, channels); got "
+            + ", ".join(str(tuple(t.shape)) for t in items[:3])
+        )
+    max_n = max(t.shape[0] for t in items)
+    embeds = torch.zeros(len(items), max_n, items[0].shape[1],
+                         dtype=items[0].dtype, device=items[0].device)
+    mask = torch.zeros(len(items), max_n, dtype=torch.long, device=items[0].device)
+    for row, tensor in enumerate(items):
+        embeds[row, :tensor.shape[0]] = tensor
+        mask[row, :tensor.shape[0]] = 1
+    return ConditioningBatch(embeds=embeds, mask=mask)
+
+
+def _encode_zimage(model, captions: list[str], device,
+                    *, slice_size: int = None,
+                    max_sequence_length: int = None,
+                    dtype: Optional[torch.dtype] = None,
+                    **_unused) -> ConditioningBatch:
+    """Z-Image conditioning: Qwen3 prompt formatting the generic
+    ``pipeline_encode_prompt`` path cannot express.
+
+    ``ZImagePipeline._encode_prompt`` (verified against diffusers 0.42.1) does
+    three things no other base does: applies the Qwen chat template with
+    ``enable_thinking=True``, reads ``hidden_states[-2]`` instead of the last
+    layer, and returns a **list** of per-prompt tensors with the padding
+    stripped. So it gets its own encoder entry: same formatting, but re-padded
+    into the standard ``(B, N, C)`` + mask layout, and the ``zimage`` forward
+    adapter (core/loss_diffusers.py) un-pads it again before handing the list
+    to ``ZImageTransformer2DModel``.
+    """
+    pipe = model.build_inference_pipeline()
+    max_seq = _resolve_max_sequence_length(model, max_sequence_length)
+    out_dtype = dtype if dtype is not None else getattr(model, "dtype", None)
+
+    step = slice_size or len(captions)
+    batches: list[ConditioningBatch] = []
+    for start in range(0, len(captions), max(step, 1)):
+        chunk = list(captions[start:start + step])
+        # do_classifier_free_guidance=False skips the (useless here) negative
+        # pass; guidance-free training uses cond-dropout instead.
+        prompt_embeds, _ = pipe.encode_prompt(
+            chunk,
+            device=device,
+            do_classifier_free_guidance=False,
+            max_sequence_length=max_seq,
+        )
+        batch = _ragged_to_batch(list(prompt_embeds))
+        batches.append(batch.to(device=device, dtype=out_dtype))
+
+    return ConditioningBatch.cat(batches)
+
+
 # ---------------------------------------------------------------------------
 # Dispatch table + public entry points
 # ---------------------------------------------------------------------------
@@ -384,6 +472,7 @@ def _encode_pipeline_prompt(model, captions: list[str], device,
 _CONDITIONING_ENCODER_FNS: dict[str, Callable[..., ConditioningBatch]] = {
     "gemma_chi": _encode_gemma_chi,
     "pipeline_encode_prompt": _encode_pipeline_prompt,
+    "zimage": _encode_zimage,
 }
 
 

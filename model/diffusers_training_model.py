@@ -38,7 +38,7 @@ import safetensors
 import torch
 import torch.nn as nn
 
-from model.bases import TrainBaseSpec
+from model.bases import TrainBaseSpec, quant_backend
 from model.dtype_utils import resolve_dtype
 from optimizer.optimizers import EveryDreamOptimizer
 
@@ -497,36 +497,101 @@ def _bnb_mode_kwargs(mode: str) -> dict:
     )
 
 
+#: torchao width → the torchao.quantization config CLASS implementing it. torchao
+#: 0.7+ replaced the ``int8_weight_only()`` factories with these classes, so the
+#: names are data here and resolved by getattr (a missing class means an old
+#: torchao, which is a clear error rather than an ImportError at call depth).
+_TORCHAO_CONFIGS: dict[str, str] = {
+    "int8": "Int8WeightOnlyConfig",
+    "int4": "Int4WeightOnlyConfig",
+    "fp8": "Float8WeightOnlyConfig",
+}
+
+
+def _torchao_quant_type(bits: str):
+    """Instantiated torchao config for one width (``int8`` | ``int4`` | ``fp8``)."""
+    import torchao
+
+    from model.bases import VALID_QUANT_MODES
+
+    name = _TORCHAO_CONFIGS.get(bits)
+    if name is None:   # guarded by quant_backend today; keeps this callable honest
+        raise ValueError(
+            f"TorchAO implements {', '.join(sorted(_TORCHAO_CONFIGS))} "
+            f"(valid modes: {', '.join(VALID_QUANT_MODES)})"
+        )
+    if not hasattr(torchao.quantization, name):
+        raise RuntimeError(
+            f"torchao {getattr(torchao, '__version__', '?')} exposes no {name} — "
+            f"--*-quantization torchao_{bits} needs torchao >= 0.7 (config-class API)"
+        )
+    return getattr(torchao.quantization, name)()
+
+
+def _quant_config(mode: str, role: str):
+    """One quantization mode → the config object for the component's library.
+
+    *role* is ``"infer"`` (a frozen component loaded through ``transformers``) or
+    ``\"trainable\"`` (the backbone, loaded through ``diffusers``). The two libraries
+    ship same-named but distinct config classes and each ``from_pretrained`` only
+    accepts its own, which is why bitsandbytes already branched here (s6t.2) and
+    why TorchAO has to as well. ``"none"`` returns None.
+    """
+    backend, bits = quant_backend(mode)
+    if backend == "none":
+        return None
+
+    if backend == "torchao":
+        quant_type = _torchao_quant_type(bits)
+        if role == "trainable":
+            from diffusers import TorchAoConfig as QuantConfig
+        else:
+            from transformers import TorchAoConfig as QuantConfig
+        return QuantConfig(quant_type=quant_type)
+
+    if role == "trainable":
+        from diffusers import BitsAndBytesConfig as QuantConfig
+    else:
+        from transformers import BitsAndBytesConfig as QuantConfig
+    return QuantConfig(**_bnb_mode_kwargs(bits))
+
+
+def _is_quantized(mode: str) -> bool:
+    """True for any mode that quantizes; raises ValueError on an unknown string
+    (previously a typo silently meant 'no quantization')."""
+    return quant_backend(mode)[0] != "none"
+
+
 def _build_quant_mapping(args, spec: TrainBaseSpec) -> dict:
     """Per-component quant_mapping for pipeline-level PipelineQuantizationConfig.
 
-    One code path handles uniform and mixed quantization (e.g. text encoder
-    int4 + backbone int8). Inference-only components (spec.quantize_infer,
-    driven by --te_quantization) get the transformers BitsAndBytesConfig; QLoRA
-    trainable components (spec.quantize_trainable, driven by
-    --backbone_quantization) get the diffusers one. The VAE is never
-    quantizable and is asserted absent.
+    One code path handles uniform and mixed quantization and both backends (e.g.
+    text encoder int4 on bitsandbytes + backbone torchao_int8). Inference-only
+    components (spec.quantize_infer, driven by --te_quantization) get the
+    transformers config class; QLoRA trainable components
+    (spec.quantize_trainable, driven by --backbone_quantization) get the diffusers
+    one — see :func:`_quant_config`. The VAE is never quantizable and is asserted
+    absent.
     """
     mapping: dict[str, Any] = {}
     te_q = getattr(args, "te_quantization", "none")
     backbone_q = getattr(args, "backbone_quantization", "none")
 
-    if te_q in ("int8", "int4"):
+    if _is_quantized(te_q):
         if not (spec.capabilities.quantization_infer and spec.quantize_infer):
             raise ValueError(
                 f"{spec.label} does not support quantizing inference components "
                 f"(spec.quantize_infer is empty / capability off); remove --te_quantization."
             )
-        from transformers import BitsAndBytesConfig as TransformersBnBConfig
         for component in spec.quantize_infer:
-            mapping[component] = TransformersBnBConfig(**_bnb_mode_kwargs(te_q))
+            mapping[component] = _quant_config(te_q, "infer")
 
-    if backbone_q in ("int8", "int4"):
+    if _is_quantized(backbone_q):
         if not getattr(args, "lora", False):
             raise ValueError(
                 "--backbone_quantization requires --lora: QLoRA is the only supported "
-                "quantized-training mode — full-weight training on quantized bitsandbytes "
-                "weights is unsupported."
+                "quantized-training mode — full-weight training on quantized weights "
+                "is unsupported."
             )
         if not (spec.capabilities.quantization_trainable and spec.quantize_trainable):
             raise ValueError(
@@ -534,9 +599,8 @@ def _build_quant_mapping(args, spec: TrainBaseSpec) -> dict:
                 f"(spec.quantize_trainable is empty / capability off); remove "
                 f"--backbone_quantization."
             )
-        from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
         for component in spec.quantize_trainable:
-            mapping[component] = DiffusersBnBConfig(**_bnb_mode_kwargs(backbone_q))
+            mapping[component] = _quant_config(backbone_q, "trainable")
 
     assert "vae" not in mapping, "VAE must never be quantized"
     return mapping
@@ -588,18 +652,36 @@ def _load_diffusers_pipeline(args, spec: TrainBaseSpec):
 
 
 def _prepare_kbit_backbone(args, model: DiffusersTrainingModel) -> None:
-    """QLoRA gradient-checkpointing ownership: for a k-bit quantized backbone,
-    peft.prepare_model_for_kbit_training() owns gradient checkpointing (it
-    enables it and freezes incompatible layers). train_diffusers.py must skip
-    backbone.enable_gradient_checkpointing() when model.is_kbit_prepared is
-    True to avoid double-enabling conflicts/warnings."""
-    if getattr(args, "backbone_quantization", "none") not in ("int8", "int4"):
+    """QLoRA gradient-checkpointing ownership: a k-bit backbone needs gradient
+    checkpointing, and train_diffusers.py must skip
+    backbone.enable_gradient_checkpointing() when model.is_kbit_prepared is True
+    to avoid double-enabling conflicts/warnings.
+
+    Gradient checkpointing is enabled through the diffusers ``ModelMixin`` API for
+    BOTH backends, and peft's helper is deliberately NOT asked to do it: with
+    ``use_gradient_checkpointing=True`` it calls ``model.enable_input_require_grads()``
+    and, when that attribute is absent, falls back to
+    ``model.get_input_embeddings().register_forward_hook(...)`` — diffusers
+    transformers have neither, so ``--backbone_quantization`` died with
+    ``AttributeError: 'ZImageTransformer2DModel' object has no attribute
+    'get_input_embeddings'`` (measured on-box 2026-12-10). SANA never hit this only
+    because its spec still declares an empty ``quantize_trainable``. What peft's
+    helper remains responsible for is the bitsandbytes-specific fp16→fp32 module
+    upcast, which it performs without touching embeddings once gradient
+    checkpointing is left to us.
+    """
+    backend, _ = quant_backend(getattr(args, "backbone_quantization", "none"))
+    if backend == "none":
         return
-    from peft import prepare_model_for_kbit_training
-    prepare_model_for_kbit_training(
-        model.backbone,
-        use_gradient_checkpointing=getattr(args, "gradient_checkpointing", False),
-    )
+
+    if getattr(args, "gradient_checkpointing", False) and \
+            hasattr(model.backbone, "enable_gradient_checkpointing"):
+        model.backbone.enable_gradient_checkpointing()
+
+    if backend == "bnb":
+        from peft import prepare_model_for_kbit_training
+        prepare_model_for_kbit_training(model.backbone, use_gradient_checkpointing=False)
+
     model.is_kbit_prepared = True
 
 

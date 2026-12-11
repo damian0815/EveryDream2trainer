@@ -27,6 +27,7 @@ harness (doc/SANA_VIDEO_DEBUG.md) and the g12 probes keep working unchanged.
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import nullcontext
 from typing import Callable, Tuple
 
@@ -98,11 +99,163 @@ def _forward_generic_transformer(backbone: torch.nn.Module, noisy_z: torch.Tenso
     return out
 
 
+#: ED2's TrainFlowMatchEulerDiscreteScheduler keeps the diffusers flow-match
+#: default of 1000 train timesteps, so a training timestep maps onto flow time as
+#: ``sigma = t / 1000``. Each base then wants its own variant of that number,
+#: which is why the conversion lives in the adapters, not upstream.
+_FLOW_TRAIN_TIMESTEPS = 1000.0
+
+
+def _flow_sigma(timesteps: torch.Tensor) -> torch.Tensor:
+    """Training timesteps (0…1000) → flow-matching sigma ∈ [0, 1]."""
+    return timesteps.float() / _FLOW_TRAIN_TIMESTEPS
+
+
+def _strip_embed_padding(cond: ConditioningBatch) -> list[torch.Tensor]:
+    """(B, N, C) + (B, N) mask → list of per-row ``(N_i, C)`` tensors with the
+    padding removed — the ragged layout Z-Image's transformer expects."""
+    if cond.mask is None:
+        return list(cond.embeds.unbind(0))
+    return [row[mask.bool()] for row, mask in zip(cond.embeds.unbind(0), cond.mask.unbind(0))]
+
+
+def _forward_zimage(backbone: torch.nn.Module, noisy_z: torch.Tensor,
+                    cond: ConditioningBatch, timesteps: torch.Tensor) -> torch.Tensor:
+    """Z-Image's DiT call (verified against diffusers 0.42.1): the transformer
+    takes ``x`` / ``t`` / ``cap_feats`` as **per-image lists**, not the standard
+    ``hidden_states`` / ``encoder_hidden_states`` kwargs — hence a dedicated
+    adapter instead of ``generic_transformer``.
+
+    Two conventions are copied from ``ZImagePipeline.__call__``:
+      * the model is fed the *reversed* flow time ``1 - sigma`` (the pipeline
+        passes ``(1000 - t) / 1000``; ``ZImageTransformer2DModel`` scales by its
+        ``t_scale=1000`` internally);
+      * the model predicts the NEGATED flow velocity, which the pipeline flips
+        back with ``noise_pred = -noise_pred`` before ``scheduler.step``.
+
+    The negation happens here so the rest of the trainer keeps one shared
+    convention: ``spec.prediction_target='flow_velocity'`` (ε − z₀) for the loss,
+    DPO and self-flow alike. No dtype cast: ``encode_latents`` already delivers
+    latents in the backbone dtype, and casting from a quantized parameter dtype
+    would be wrong for a QLoRA backbone.
+    """
+    if noisy_z.ndim != 4:
+        raise ValueError(
+            f"forward_adapter 'zimage' expects 4D (B, C, H, W) latents, "
+            f"got {tuple(noisy_z.shape)}"
+        )
+    # (B, C, H, W) → per-image (C, 1, H, W): a temporal axis is inserted, exactly
+    # like pipeline_z_image.py's `latents.unsqueeze(2)` + `unbind(dim=0)`.
+    x_list = [image.unsqueeze(1) for image in noisy_z.unbind(0)]
+    out = backbone(x_list, 1.0 - _flow_sigma(timesteps), _strip_embed_padding(cond),
+                   return_dict=False)[0]
+    pred = torch.stack([item for item in out], dim=0).squeeze(2)
+    return -pred
+
+
+def _krea2_patch_size(backbone: torch.nn.Module, latent_channels: int) -> int:
+    """Spatial patch size implied by the checkpoint: the transformer takes
+    ``vae_channels * patch_size**2`` input channels (64 = 16 × 2² for Krea 2).
+    Derived rather than hardcoded so a differently packed variant fails loudly
+    instead of silently mis-packing the latents."""
+    in_channels = backbone.config.in_channels
+    if in_channels % latent_channels:
+        raise ValueError(
+            f"krea2 transformer in_channels={in_channels} is not a multiple of the "
+            f"VAE channel count {latent_channels} — latents and checkpoint disagree"
+        )
+    area = in_channels // latent_channels
+    side = math.isqrt(area)
+    if side * side != area:
+        raise ValueError(
+            f"krea2 transformer in_channels={in_channels} / vae channels="
+            f"{latent_channels} gives {area}, not a square patch size"
+        )
+    return side
+
+
+def _krea2_position_ids(text_seq_len: int, grid_height: int, grid_width: int,
+                        device: torch.device) -> torch.Tensor:
+    """Verbatim port of ``Krea2Pipeline.prepare_position_ids``: the
+    ``(text + image, 3)`` rotary coordinates. Text rows sit at the origin, image
+    rows carry their ``(0, h, w)`` latent-grid position. The transformer cannot
+    derive these from the packed sequence, so the adapter rebuilds them per call."""
+    text_ids = torch.zeros(text_seq_len, 3, device=device)
+    image_ids = torch.zeros(grid_height, grid_width, 3, device=device)
+    image_ids[..., 1] = torch.arange(grid_height, device=device)[:, None]
+    image_ids[..., 2] = torch.arange(grid_width, device=device)[None, :]
+    image_ids = image_ids.reshape(grid_height * grid_width, 3)
+    return torch.cat([text_ids, image_ids], dim=0)
+
+
+def _forward_krea2(backbone: torch.nn.Module, noisy_z: torch.Tensor,
+                   cond: ConditioningBatch, timesteps: torch.Tensor) -> torch.Tensor:
+    """Krea 2's DiT call: latents are packed into ``patch_size``-square tokens
+    and conditioning is a per-token **stack** of tapped Qwen3-VL layers
+    ``(B, N, num_text_layers, text_hidden_dim)``, fused inside the transformer.
+
+    Mirrors ``Krea2Pipeline`` (diffusers 0.42.1): packed ``hidden_states``
+    ``(B, grid_h*grid_w, C*p²)``, ``timestep`` as flow time in [0, 1]
+    (``Krea2TimestepEmbedding`` multiplies by 1e3 itself), explicit
+    ``position_ids``, and ``encoder_attention_mask`` from the conditioning mask
+    (Krea 2 always attends with a text padding mask). The packed prediction is
+    unpacked back to (B, C, H, W) — dropping the pipeline's trailing 1-frame
+    axis, since image training compares against 4D latents.
+    """
+    if noisy_z.ndim != 4:
+        raise ValueError(
+            f"forward_adapter 'krea2' expects 4D (B, C, H, W) latents, "
+            f"got {tuple(noisy_z.shape)}"
+        )
+    if cond.embeds.ndim != 4:
+        raise ValueError(
+            f"krea2 conditioning must be 4D (B, N, num_text_layers, dim), got "
+            f"{tuple(cond.embeds.shape)} — check spec.conditioning_kind and the "
+            "pipeline's get_text_hidden_states taps"
+        )
+    batch, channels, height, width = noisy_z.shape
+    patch = _krea2_patch_size(backbone, channels)
+    grid_h, grid_w = height // patch, width // patch
+    if grid_h * patch != height or grid_w * patch != width:
+        raise ValueError(
+            f"krea2 latent grid ({height}, {width}) is not divisible by the "
+            f"transformer patch size {patch} — buckets must be multiples of "
+            f"{patch * 16} pixels (spec.resolution_step)"
+        )
+
+    packed = (
+        noisy_z.view(batch, channels, grid_h, patch, grid_w, patch)
+        .permute(0, 2, 4, 1, 3, 5)
+        .reshape(batch, grid_h * grid_w, channels * patch * patch)
+    )
+    out = backbone(
+        hidden_states=packed,
+        encoder_hidden_states=cond.embeds,
+        timestep=_flow_sigma(timesteps),
+        position_ids=_krea2_position_ids(cond.embeds.shape[1], grid_h, grid_w,
+                                        noisy_z.device),
+        # Krea2Attention hands the mask straight to SDPA, which rejects integral
+        # dtypes; Krea2Pipeline.get_text_hidden_states returns a bool mask, but an
+        # embedding cache round-trip or the tokenizer fallback can hand us long.
+        encoder_attention_mask=None if cond.mask is None else cond.mask.bool(),
+        return_dict=False,
+    )[0]
+
+    out_channels = out.shape[-1] // (patch * patch)
+    unpacked = (
+        out.view(batch, grid_h, grid_w, out_channels, patch, patch)
+        .permute(0, 3, 1, 4, 2, 5)
+    )
+    return unpacked.reshape(batch, out_channels, height, width)
+
+
 #: ``spec.forward_adapter`` → forward callable. Values are plain functions —
 #: hence the ``_FNS`` suffix (bd s6t.3 naming convention).
 _FORWARD_ADAPTER_FNS: dict[str, Callable[..., torch.Tensor]] = {
     "sana": _forward_sana,
     "generic_transformer": _forward_generic_transformer,
+    "zimage": _forward_zimage,
+    "krea2": _forward_krea2,
 }
 
 

@@ -114,7 +114,8 @@ class TestLatentDispatch(unittest.TestCase):
 
     def test_all_normalizer_kinds_registered(self):
         self.assertEqual(set(_LATENT_NORMALIZER_FNS),
-                         {"scaling_factor", "shift_scale", "wan_channel_norm", "none"})
+                         {"scaling_factor", "shift_scale", "wan_channel_norm",
+                          "qwen_channel_norm", "none"})
 
     def test_scaling_factor_matches_train_sana_order(self):
         raw = torch.randn(2, 32, 4, 4)
@@ -353,7 +354,7 @@ class TestConditioningDispatch(unittest.TestCase):
 
     def test_table_keys(self):
         self.assertEqual(set(_CONDITIONING_ENCODER_FNS),
-                         {"gemma_chi", "pipeline_encode_prompt"})
+                         {"gemma_chi", "pipeline_encode_prompt", "zimage"})
 
     def test_gemma_chi_preserves_lowercase_and_chi(self):
         model = FakeCondModel(TRAIN_BASE_SPECS["sana"])
@@ -495,7 +496,8 @@ class TestLossDispatch(unittest.TestCase):
         self.scheduler = FakeScheduler()
 
     def test_table_keys(self):
-        self.assertEqual(set(_FORWARD_ADAPTER_FNS), {"sana", "generic_transformer"})
+        self.assertEqual(set(_FORWARD_ADAPTER_FNS),
+                         {"sana", "generic_transformer", "zimage", "krea2"})
 
     def test_sana_adapter_passes_documented_kwargs(self):
         backbone = RecordingTransformer()
@@ -667,6 +669,340 @@ class TestLossSanaDelegation(unittest.TestCase):
                               cond.embeds, cond.mask, t, noise=noise)
         for x, y in zip(a, b):
             self.assertTrue(torch.equal(x, y))
+
+
+class TestQwenImageChannelNorm(unittest.TestCase):
+    """Krea 2's AutoencoderKLQwenImage ships per-channel latents_mean/std with no
+    scaling_factor. The shared channel normalizer derives its broadcast shape
+    from latents.ndim: a hardcoded 5D view made 4D image latents broadcast into
+    a 5D result instead of normalizing per channel (bd 59f)."""
+
+    def _vae(self, latent):
+        cfg = FakeConfig(z_dim=16,
+                         latents_mean=[0.1 * i - 0.75 for i in range(16)],
+                         latents_std=[1.0 + 0.2 * (i % 5) for i in range(16)])
+        vae = FakeVAE(cfg, lambda imgs: FakeKLOutput(FakeVAEDist(latent, latent)))
+        return vae, cfg
+
+    def test_4d_latents_stay_4d_and_normalize_per_channel(self):
+        latent = torch.randn(2, 16, 5, 3)
+        vae, cfg = self._vae(latent)
+        model = FakeModel(TRAIN_BASE_SPECS["krea2"], vae)
+        out = encode_latents(model, torch.zeros(2, 3, 40, 24), torch.device("cpu"))
+        mean = torch.tensor(cfg.latents_mean, dtype=torch.float32).view(1, 16, 1, 1)
+        std = torch.tensor(cfg.latents_std, dtype=torch.float32).view(1, 16, 1, 1)
+        self.assertEqual(out.ndim, 4)
+        self.assertTrue(torch.allclose(out, (latent - mean) / std))
+
+    def test_5d_video_latents_unaffected(self):
+        """The sana-video (s78 parity) path keeps its exact 5D normalization."""
+        latent = torch.randn(1, 16, 2, 4, 4)
+        vae, cfg = self._vae(latent)
+        model = FakeModel(TRAIN_BASE_SPECS["sana-video"], vae)
+        out = encode_latents(model, torch.zeros(1, 3, 2, 8, 8), torch.device("cpu"))
+        mean = torch.tensor(cfg.latents_mean, dtype=torch.float32).view(1, 16, 1, 1, 1)
+        std = torch.tensor(cfg.latents_std, dtype=torch.float32).view(1, 16, 1, 1, 1)
+        self.assertTrue(torch.equal(out, (latent - mean) / std))
+
+
+class TestLayerStackedConditioning(unittest.TestCase):
+    """Krea 2 conditions with (B, N, num_text_layers, dim) — 4D embeds whose
+    sequence axis is still dim 1. Every batch-merge helper must pad THAT axis."""
+
+    def test_cat_pads_sequence_axis_not_layer_axis(self):
+        short = ConditioningBatch(embeds=torch.ones(1, 3, 12, 8),
+                                  mask=torch.ones(1, 3, dtype=torch.long))
+        long = ConditioningBatch(embeds=torch.full((1, 5, 12, 8), 2.0),
+                                 mask=torch.ones(1, 5, dtype=torch.long))
+        merged = ConditioningBatch.cat([short, long])
+        self.assertEqual(tuple(merged.embeds.shape), (2, 5, 12, 8))
+        self.assertTrue(torch.equal(merged.embeds[1], torch.full((5, 12, 8), 2.0)))
+        self.assertTrue(torch.equal(merged.embeds[0, 3:], torch.zeros(2, 12, 8)))
+        self.assertEqual(merged.mask[0].tolist(), [1, 1, 1, 0, 0])
+
+    def test_trim_and_pad_batch_keeps_layer_axis(self):
+        items = [
+            ConditioningBatch(embeds=torch.ones(1, 6, 4, 8),
+                              mask=torch.tensor([[1, 1, 1, 0, 0, 0]])),
+            ConditioningBatch(embeds=torch.ones(1, 2, 4, 8) * 3,
+                              mask=torch.ones(1, 2, dtype=torch.long)),
+        ]
+        merged = ConditioningBatch.trim_and_pad_batch(items)
+        self.assertEqual(tuple(merged.embeds.shape), (2, 3, 4, 8))  # trimmed 6→3, padded 2→3
+        self.assertEqual(merged.mask.tolist(), [[1, 1, 1], [1, 1, 0]])
+
+    def test_apply_cond_dropout_expands_4d_null(self):
+        batch = ConditioningBatch(embeds=torch.ones(2, 4, 3, 5),
+                                  mask=torch.ones(2, 4, dtype=torch.long))
+        null = ConditioningBatch(embeds=torch.zeros(1, 2, 3, 5),
+                                 mask=torch.zeros(1, 2, dtype=torch.long))
+        out = batch.apply_cond_dropout(torch.tensor([True, False]), null)
+        self.assertEqual(tuple(out.embeds.shape), (2, 4, 3, 5))
+        self.assertTrue(torch.equal(out.embeds[0], torch.zeros(4, 3, 5)))
+        self.assertTrue(torch.equal(out.embeds[1], torch.ones(4, 3, 5)))
+
+    def test_3d_layout_is_unchanged(self):
+        embeds = torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4)
+        merged = ConditioningBatch.cat([
+            ConditioningBatch(embeds=embeds[:1]),
+            ConditioningBatch(embeds=embeds[1:]),
+        ])
+        self.assertTrue(torch.equal(merged.embeds, embeds))
+
+
+class TestZimageConditioningEncoder(unittest.TestCase):
+    """core/conditioning._encode_zimage: ZImagePipeline hands back a LIST of
+    unpadded (N_i, cap_feat_dim) tensors; the encoder re-pads them into the
+    standard batch layout so slicing/caching keep working (bd s6t.6)."""
+
+    def _model(self, by_caption):
+        """Fake pipeline whose encode_prompt returns ONE unpadded (N_i, C) tensor
+        per caption, exactly like ZImagePipeline._encode_prompt."""
+        class Pipe:
+            def __init__(self):
+                self.calls = []
+
+            def encode_prompt(self, prompts, device=None,
+                              do_classifier_free_guidance=True, max_sequence_length=None):
+                self.calls.append((list(prompts), do_classifier_free_guidance,
+                                   max_sequence_length))
+                return [by_caption[p] for p in prompts], []
+
+        model = FakeCondModel(TRAIN_BASE_SPECS["zimage"])
+        model.pipe = Pipe()
+        return model
+
+    def test_ragged_lists_are_repadded_with_trailing_mask(self):
+        first = torch.arange(3 * 4).reshape(3, 4).float()
+        second = torch.arange(5 * 4).reshape(5, 4).float()
+        model = self._model({"a": first, "b": second})
+        cond = encode_conditioning(model, ["a", "b"], torch.device("cpu"))
+        # no negative pass: guidance-free training uses cond-dropout instead
+        self.assertFalse(model.pipe.calls[0][1])
+        self.assertEqual(model.pipe.calls[0][2], 300)      # model.max_sequence_length
+        self.assertEqual(tuple(cond.embeds.shape), (2, 5, 4))
+        self.assertEqual(cond.mask.tolist(), [[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]])
+        self.assertTrue(torch.equal(cond.embeds[0, :3], first))
+        self.assertTrue(torch.equal(cond.embeds[1], second))
+
+    def test_slice_size_matches_full_batch(self):
+        by_caption = {"a": torch.randn(3, 4), "b": torch.randn(5, 4)}
+        full = encode_conditioning(self._model(by_caption), ["a", "b"], torch.device("cpu"))
+        sliced = encode_conditioning(self._model(by_caption), ["a", "b"], torch.device("cpu"),
+                                     slice_size=1)
+        self.assertEqual(sliced.embeds.shape, full.embeds.shape)
+        self.assertTrue(torch.equal(sliced.embeds, full.embeds))
+        self.assertTrue(torch.equal(sliced.mask, full.mask))
+
+    def test_rejects_unragged_pipeline_output(self):
+        # a batched 3D tensor instead of per-prompt 2D tensors
+        model = self._model({"a": torch.randn(1, 3, 4)})
+        with self.assertRaises(ValueError):
+            encode_conditioning(model, ["a"], torch.device("cpu"))
+
+
+class RecordingZImageTransformer(nn.Module):
+    """Stands in for ZImageTransformer2DModel's positional list API
+    (x, t, cap_feats); scales each per-image latent so the adapter's
+    stack/squeeze/negate path is checkable."""
+
+    def __init__(self, scale=0.5):
+        super().__init__()
+        self.scale = scale
+        self.calls = []
+
+    def forward(self, x, t, cap_feats, return_dict=True, **kwargs):
+        self.calls.append(FakeConfig(x=list(x), t=t, cap_feats=list(cap_feats)))
+        return (types.SimpleNamespace(sample=[img * self.scale for img in x]),) \
+            if return_dict else ([img * self.scale for img in x],)
+
+
+class RecordingKrea2Transformer(nn.Module):
+    """Stands in for Krea2Transformer2DModel: echoes the packed latents back
+    unchanged, so the adapter's pack→unpack round-trip must be exact."""
+
+    def __init__(self, in_channels=64):
+        super().__init__()
+        self.config = FakeConfig(in_channels=in_channels)
+        self.calls = []
+
+    def forward(self, hidden_states=None, encoder_hidden_states=None, timestep=None,
+                position_ids=None, encoder_attention_mask=None, return_dict=True, **kwargs):
+        self.calls.append(FakeConfig(hidden_states=hidden_states,
+                                     encoder_hidden_states=encoder_hidden_states,
+                                     timestep=timestep, position_ids=position_ids,
+                                     encoder_attention_mask=encoder_attention_mask))
+        return (hidden_states,)
+
+
+class TestZimageAdapterContract(unittest.TestCase):
+    """core/loss_diffusers._forward_zimage's claims about pipeline_z_image.py:
+    per-image (C, 1, H, W) list, reversed flow time, unpadded caption list,
+    and the negated-velocity convention (bd s6t.6)."""
+
+    def setUp(self):
+        self.spec = TRAIN_BASE_SPECS["zimage"]
+        torch.manual_seed(11)
+        self.z = torch.randn(2, 16, 4, 4)
+        self.noise = torch.randn_like(self.z)
+        self.timesteps = torch.tensor([250.0, 900.0])
+        self.cond = ConditioningBatch(
+            embeds=torch.randn(2, 5, 8),
+            mask=torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]]),
+        )
+        self.scheduler = FakeScheduler()
+
+    def test_forward_kwargs_match_the_pipeline(self):
+        backbone = RecordingZImageTransformer()
+        _, pred, target = compute_diffusers_loss(
+            backbone, self.scheduler, self.z, self.cond, self.timesteps,
+            spec=self.spec, noise=self.noise)
+        call = backbone.calls[0]
+        self.assertEqual([tuple(t.shape) for t in call.x], [(16, 1, 4, 4)] * 2)
+        self.assertTrue(torch.allclose(call.t, 1.0 - self.timesteps / 1000))
+        self.assertEqual([int(c.shape[0]) for c in call.cap_feats], [5, 3])
+        self.assertEqual(tuple(pred.shape), tuple(self.z.shape))
+        # the adapter flips the model's negated velocity back into ε − z₀ space
+        noisy = self.scheduler.add_noise(self.z, self.noise, self.timesteps)
+        self.assertTrue(torch.allclose(pred, -0.5 * noisy))
+        self.assertTrue(torch.allclose(target, self.noise - self.z))
+
+    def test_rejects_5d_latents(self):
+        with self.assertRaises(ValueError):
+            compute_diffusers_loss(RecordingZImageTransformer(), self.scheduler,
+                                   self.z.unsqueeze(2), self.cond, self.timesteps,
+                                   spec=self.spec, noise=self.noise.unsqueeze(2))
+
+
+class TestKrea2AdapterContract(unittest.TestCase):
+    """core/loss_diffusers._forward_krea2: patch-packed latents, explicit
+    position_ids, flow time in [0, 1], and an exact pack→unpack round-trip."""
+
+    def setUp(self):
+        self.spec = TRAIN_BASE_SPECS["krea2"]
+        torch.manual_seed(13)
+        self.z = torch.randn(2, 16, 4, 4)
+        self.noise = torch.randn_like(self.z)
+        self.timesteps = torch.tensor([100.0, 700.0])
+        self.cond = ConditioningBatch(
+            embeds=torch.randn(2, 5, 3, 8),
+            mask=torch.tensor([[1, 1, 1, 1, 0], [1, 1, 1, 1, 1]]),
+        )
+        self.scheduler = FakeScheduler()
+
+    def test_packs_latents_and_builds_position_ids(self):
+        backbone = RecordingKrea2Transformer(in_channels=64)
+        loss, pred, _ = compute_diffusers_loss(
+            backbone, self.scheduler, self.z, self.cond, self.timesteps,
+            spec=self.spec, noise=self.noise)
+        call = backbone.calls[0]
+        self.assertEqual(tuple(call.hidden_states.shape), (2, 4, 64))   # 2×2 grid, 16ch × 2²
+        self.assertEqual(tuple(call.position_ids.shape), (5 + 4, 3))    # text rows then image rows
+        self.assertTrue(torch.allclose(call.timestep, self.timesteps / 1000))
+        # SDPA needs a bool mask; the adapter normalizes whatever arrived
+        self.assertTrue(call.encoder_attention_mask.dtype == torch.bool)
+        self.assertTrue(torch.equal(call.encoder_attention_mask, self.cond.mask.bool()))
+        self.assertTrue(torch.equal(call.encoder_hidden_states, self.cond.embeds))
+        # identity backbone ⇒ pack then unpack must return the noisy latents exactly
+        noisy = self.scheduler.add_noise(self.z, self.noise, self.timesteps)
+        self.assertTrue(torch.equal(pred, noisy))
+        self.assertEqual(tuple(loss.shape), tuple(self.z.shape))
+        self.assertTrue(torch.isfinite(loss).all())
+
+    def test_packing_order_matches_pipeline(self):
+        """Reproduces Krea2Pipeline._pack_latents on the same tensor."""
+        backbone = RecordingKrea2Transformer(in_channels=64)
+        compute_diffusers_loss(backbone, self.scheduler, self.z, self.cond,
+                              self.timesteps, spec=self.spec, noise=self.noise)
+        packed = backbone.calls[0].hidden_states
+        # what the pipeline would have packed: the *noisy* latents
+        noisy = self.scheduler.add_noise(self.z, self.noise, self.timesteps)
+        p = 2
+        manual = (
+            noisy.view(2, 16, 4 // p, p, 4 // p, p)
+            .permute(0, 2, 4, 1, 3, 5)
+            .reshape(2, 4, 16 * p * p)
+        )
+        self.assertTrue(torch.allclose(packed, manual))
+
+    def test_rejects_3d_conditioning(self):
+        bad_cond = ConditioningBatch(embeds=torch.randn(2, 5, 8),
+                                     mask=torch.ones(2, 5, dtype=torch.long))
+        with self.assertRaises(ValueError):
+            compute_diffusers_loss(RecordingKrea2Transformer(), self.scheduler, self.z,
+                                   bad_cond, self.timesteps, spec=self.spec,
+                                   noise=self.noise)
+
+    def test_patch_size_derivation_fails_loudly(self):
+        from core.loss_diffusers import _krea2_patch_size
+        self.assertEqual(_krea2_patch_size(RecordingKrea2Transformer(64), 16), 2)
+        with self.assertRaises(ValueError):      # 70 / 16 is not a square patch
+            _krea2_patch_size(RecordingKrea2Transformer(70), 16)
+
+
+class TestRealTinyBackbones(unittest.TestCase):
+    """The two adapters were written against diffusers 0.42.1's real model
+    APIs. Prove it on randomly-initialized tiny transformers (zero downloads,
+    CPU) including a backward pass, and pin that the specs' LoRA target names
+    actually exist on those architectures."""
+
+    @staticmethod
+    def _tiny_zimage():
+        from diffusers import ZImageTransformer2DModel
+        return ZImageTransformer2DModel(
+            in_channels=16, dim=64, n_layers=2, n_refiner_layers=1,
+            n_heads=2, n_kv_heads=2, cap_feat_dim=8, axes_dims=[8, 12, 12],
+        )
+
+    @staticmethod
+    def _tiny_krea2():
+        from diffusers import Krea2Transformer2DModel
+        return Krea2Transformer2DModel(
+            in_channels=64, num_layers=1, attention_head_dim=16,
+            num_attention_heads=4, num_key_value_heads=2, intermediate_size=32,
+            timestep_embed_dim=16, text_hidden_dim=8, num_text_layers=3,
+            text_num_attention_heads=2, text_num_key_value_heads=2,
+            text_intermediate_size=32, axes_dims_rope=(4, 8, 4),
+        )
+
+    def _run_step(self, backbone, spec, cond):
+        torch.manual_seed(17)
+        z = torch.randn(2, spec.latent_channels, 4, 4)
+        loss, pred, target = compute_diffusers_loss(
+            backbone, FakeScheduler(), z, cond, torch.tensor([300.0, 800.0]),
+            spec=spec, noise=torch.randn_like(z))
+        self.assertEqual(tuple(pred.shape), tuple(z.shape))
+        self.assertEqual(tuple(target.shape), tuple(z.shape))
+        self.assertTrue(torch.isfinite(loss).all())
+        loss.mean().backward()
+        trained = [n for n, p in backbone.named_parameters()
+                   if p.grad is not None and p.grad.abs().sum() > 0]
+        self.assertTrue(trained, "backward produced no nonzero gradients")
+        return backbone
+
+    def test_zimage_forward_and_backward(self):
+        cond = ConditioningBatch(embeds=torch.randn(2, 6, 8),
+                                 mask=torch.ones(2, 6, dtype=torch.long))
+        self._run_step(self._tiny_zimage(), TRAIN_BASE_SPECS["zimage"], cond)
+
+    def test_krea2_forward_and_backward(self):
+        cond = ConditioningBatch(embeds=torch.randn(2, 6, 3, 8),
+                                 mask=torch.ones(2, 6, dtype=torch.long))
+        self._run_step(self._tiny_krea2(), TRAIN_BASE_SPECS["krea2"], cond)
+
+    def test_lora_targets_are_real_linear_modules(self):
+        for backbone, spec in ((self._tiny_zimage(), TRAIN_BASE_SPECS["zimage"]),
+                              (self._tiny_krea2(), TRAIN_BASE_SPECS["krea2"])):
+            linear_names = [name for name, mod in backbone.named_modules()
+                            if isinstance(mod, nn.Linear)]
+            for target in spec.lora_targets["backbone"]:
+                matches = [n for n in linear_names if n.endswith(target)]
+                self.assertTrue(matches,
+                                f"{spec.id}: lora target {target!r} matches no Linear layer")
+            # the attention-only default must not accidentally reach the FFNs
+            self.assertFalse([n for n in linear_names
+                              if any(n.endswith(t) for t in ("w1", "w2", "up", "down"))
+                              and any(n.endswith(t) for t in spec.lora_targets["backbone"])])
 
 
 if __name__ == "__main__":

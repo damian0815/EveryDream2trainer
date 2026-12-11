@@ -357,6 +357,45 @@ class TestQuantMapping(unittest.TestCase):
         # validation) and rejects mixing modes:
         PipelineQuantizationConfig(quant_mapping=mapping)
 
+    def test_torchao_backbone_and_te_use_their_own_config_classes(self):
+        """torchao_* resolves to TorchAoConfig from the *loading* library, mirroring
+        the bitsandbytes split (transformers for the frozen encoder, diffusers for
+        the trainable backbone) — each from_pretrained only accepts its own."""
+        from diffusers import PipelineQuantizationConfig, TorchAoConfig as DiffusersTorchAo
+        from transformers import TorchAoConfig as TransformersTorchAo
+
+        args = base_args(te_quantization="torchao_int8", backbone_quantization="torchao_fp8",
+                         lora=True)
+        mapping = _build_quant_mapping(args, QLORA_SPEC)
+        self.assertIsInstance(mapping["text_encoder"], TransformersTorchAo)
+        self.assertNotIsInstance(mapping["text_encoder"], DiffusersTorchAo)
+        self.assertIsInstance(mapping["transformer"], DiffusersTorchAo)
+        self.assertEqual(type(mapping["text_encoder"].quant_type).__name__,
+                         "Int8WeightOnlyConfig")
+        self.assertEqual(type(mapping["transformer"].quant_type).__name__,
+                         "Float8WeightOnlyConfig")
+        # the mixed-backend mapping still validates as a pipeline-level config
+        PipelineQuantizationConfig(quant_mapping=mapping)
+
+    def test_bnb_alias_matches_the_bare_spelling(self):
+        """int4 and bnb_int4 are the same thing (the bare names predate the backend
+        axis and must not change meaning)."""
+        plain = _build_quant_mapping(base_args(backbone_quantization="int4", lora=True),
+                                     QLORA_SPEC)
+        alias = _build_quant_mapping(base_args(backbone_quantization="bnb_int4", lora=True),
+                                     QLORA_SPEC)
+        self.assertIs(type(plain["transformer"]), type(alias["transformer"]))
+        self.assertTrue(alias["transformer"].load_in_4bit)
+        self.assertEqual(alias["transformer"].bnb_4bit_quant_type, "nf4")
+
+    def test_unknown_quant_mode_raises_instead_of_silently_loading_fp(self):
+        # previously any unrecognized string quietly meant "no quantization"
+        for mode in ("int2", "banana", "torchao_int16", "bnb_fp8", "fp4"):
+            with self.subTest(mode=mode):
+                with self.assertRaises(ValueError):
+                    _build_quant_mapping(base_args(backbone_quantization=mode, lora=True),
+                                         QLORA_SPEC)
+
     def test_qlora_requires_lora(self):
         args = base_args(backbone_quantization="int4", lora=False)
         with self.assertRaises(ValueError) as ctx:
@@ -434,15 +473,36 @@ class TestLoadDiffusersModel(unittest.TestCase):
 
     def test_kbit_prepared_flag_set_for_qlora(self):
         with _FakeRegistry(FakeSanaPipeline=_RecordingPipeline), \
-             mock.patch("peft.prepare_model_for_kbit_training") as prep:
+             mock.patch("peft.prepare_model_for_kbit_training") as prep, \
+             mock.patch.object(SanaTransformer2DModel, "enable_gradient_checkpointing") as ckpt:
             model = load_diffusers_model(
                 base_args(backbone_quantization="int8", lora=True, gradient_checkpointing=True),
                 QLORA_SPEC,
             )
         self.assertTrue(model.is_kbit_prepared)
+        # checkpointing comes from the diffusers API, not peft: peft's path needs
+        # get_input_embeddings(), which diffusers ModelMixin does not have
+        ckpt.assert_called_once()
         prep.assert_called_once()
         self.assertIs(prep.call_args.args[0], model.backbone)
-        self.assertTrue(prep.call_args.kwargs["use_gradient_checkpointing"])
+        self.assertIs(prep.call_args.kwargs["use_gradient_checkpointing"], False)
+
+    def test_torchao_backbone_skips_peft_kbit_prep(self):
+        """peft.prepare_model_for_kbit_training is a bitsandbytes helper (it upcasts
+        fp16 modules for bnb). TorchAO tensors are plain Parameters holding a tensor
+        subclass, so only gradient checkpointing applies — is_kbit_prepared still
+        tells the driver not to enable it twice (bd s6t.7)."""
+        with _FakeRegistry(FakeSanaPipeline=_RecordingPipeline), \
+             mock.patch("peft.prepare_model_for_kbit_training") as prep, \
+             mock.patch.object(SanaTransformer2DModel, "enable_gradient_checkpointing") as ckpt:
+            model = load_diffusers_model(
+                base_args(backbone_quantization="torchao_int8", lora=True,
+                          gradient_checkpointing=True),
+                QLORA_SPEC,
+            )
+        self.assertTrue(model.is_kbit_prepared)
+        ckpt.assert_called_once()
+        prep.assert_not_called()
 
     def test_trust_remote_code_gate(self):
         spec = TrainBaseSpec(**{**QLORA_SPEC.__dict__,

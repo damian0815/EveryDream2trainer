@@ -16,10 +16,12 @@ import torch
 
 from model.bases import (
     TRAIN_BASE_SPECS,
+    VALID_QUANT_MODES,
     TrainBaseSpec,
     TrainCapabilities,
     all_base_specs,
     detect_base,
+    quant_backend,
     spec_for,
 )
 from model.dtype_utils import resolve_dtype
@@ -131,6 +133,160 @@ class TestSanaParity(unittest.TestCase):
         self.assertFalse(any(
             "trust" in f for f in TrainBaseSpec.__dataclass_fields__
         ))
+
+
+class TestZimageParity(unittest.TestCase):
+    """Pin the s6t.6 zimage row. Every value here came from diffusers 0.42.1's
+    real APIs plus the shipped Tongyi-MAI/Z-Image-Turbo configs, so a careless
+    edit must fail here rather than in a training run."""
+
+    def test_zimage_values(self):
+        spec = spec_for("zimage")
+        self.assertEqual(spec.pipeline_class, "ZImagePipeline")
+        self.assertEqual(spec.backbone_class, "ZImageTransformer2DModel")
+        self.assertEqual(spec.vae_class, "AutoencoderKL")   # the FLUX VAE
+        self.assertFalse(spec.is_video)
+        self.assertEqual(spec.resolution_step, 16)          # vae f8 × DiT patch 2
+        self.assertEqual(spec.latent_channels, 16)
+        self.assertEqual(spec.latent_norm_kind, "shift_scale")   # (z − 0.1159) × 0.3611
+        self.assertEqual(spec.default_latent_sample, "sample")
+        self.assertEqual(spec.default_max_sequence_length, 512)  # pipeline default
+        self.assertIsNone(spec.default_flow_shift)     # scheduler ships shift 3.0
+        # non-standard forward + conditioning → dedicated table entries
+        self.assertEqual(spec.forward_adapter, "zimage")
+        self.assertEqual(spec.conditioning_kind, "zimage")
+        self.assertEqual(spec.prediction_target, "flow_velocity")  # negation lives in the adapter
+        self.assertEqual(spec.lora_target, "pipeline")
+        self.assertEqual(spec.lora_targets["backbone"], ("to_q", "to_k", "to_v", "to_out.0"))
+
+    def test_zimage_is_qlora_eligible(self):
+        spec = spec_for("zimage")
+        self.assertEqual(spec.quantize_infer, ("text_encoder",))
+        self.assertEqual(spec.quantize_trainable, ("transformer",))
+        self.assertTrue(spec.capabilities.quantization_infer)
+        self.assertTrue(spec.capabilities.quantization_trainable)
+        self.assertTrue(spec.capabilities.lora_trainable)
+        self.assertFalse(spec.capabilities.te_trainable)
+        self.assertFalse(spec.capabilities.self_flow_ok)
+
+
+class TestKrea2Parity(unittest.TestCase):
+    """Pin the 59f krea2 row (krea/Krea-2-Raw: ~13.1B single-stream MMDiT,
+    Qwen3-VL-4B, AutoencoderKLQwenImage)."""
+
+    def test_krea2_values(self):
+        spec = spec_for("krea2")
+        self.assertEqual(spec.pipeline_class, "Krea2Pipeline")
+        self.assertEqual(spec.backbone_class, "Krea2Transformer2DModel")
+        self.assertEqual(spec.vae_class, "AutoencoderKLQwenImage")
+        self.assertFalse(spec.is_video)
+        self.assertEqual(spec.resolution_step, 16)          # vae f8 × DiT patch 2
+        self.assertEqual(spec.latent_channels, 16)          # Qwen VAE z_dim
+        # channel mean/std, not a scaling_factor — and NOT the 5D-only Wan view
+        self.assertEqual(spec.latent_norm_kind, "qwen_channel_norm")
+        self.assertEqual(spec.forward_adapter, "krea2")     # packed latents + position_ids
+        # encode_prompt returns (B, N, 12, 2560) + bool mask → the generic path works
+        self.assertEqual(spec.conditioning_kind, "pipeline_encode_prompt")
+        self.assertEqual(spec.default_max_sequence_length, 512)
+        self.assertIsNone(spec.default_flow_shift)          # dynamic (resolution) shifting
+
+    def test_krea2_keeps_the_vae_in_fp32(self):
+        """The Qwen-Image decoder is bf16-sensitive and ships fp32, so the dtype
+        policy is a per-module dict rather than a flat name."""
+        spec = spec_for("krea2")
+        self.assertEqual(spec.dtype_policy, {"default": "bfloat16", "vae": "float32"})
+        self.assertIs(resolve_dtype(spec.dtype_policy)["vae"], torch.float32)
+        self.assertIs(resolve_dtype(spec.dtype_policy)["default"], torch.bfloat16)
+
+    def test_krea2_is_qlora_eligible(self):
+        spec = spec_for("krea2")
+        self.assertEqual(spec.quantize_infer, ("text_encoder",))
+        self.assertEqual(spec.quantize_trainable, ("transformer",))
+        self.assertTrue(spec.capabilities.quantization_trainable)
+
+    def test_krea2_name_never_matches_a_bare_krea_repo(self):
+        """Krea 1 / earlier Krea releases are SD-family checkpoints — a bare
+        'krea' pattern would misroute them into the Krea2 loader."""
+        with self.assertRaises(ValueError):
+            detect_base("kreaio/krea-realistic-images")
+
+
+class TestRegistryDispatchCoverage(unittest.TestCase):
+    """A row is only loadable if every key it names exists in its table. This is
+    the invariant behind 'adding a base = ONE spec entry': without it a typo'd
+    conditioning_kind looks fine until the first training step."""
+
+    def test_all_spec_keys_resolve(self):
+        from core.conditioning import _CONDITIONING_ENCODER_FNS
+        from core.latents import _LATENT_NORMALIZER_FNS
+        from core.loss_diffusers import _FORWARD_ADAPTER_FNS
+
+        for spec in all_base_specs():
+            with self.subTest(base=spec.id):
+                self.assertIn(spec.conditioning_kind, _CONDITIONING_ENCODER_FNS)
+                self.assertIn(spec.forward_adapter, _FORWARD_ADAPTER_FNS)
+                self.assertIn(spec.latent_norm_kind, _LATENT_NORMALIZER_FNS)
+                self.assertIn(spec.prediction_target,
+                              ("flow_velocity", "epsilon", "v_prediction"))
+                self.assertTrue(spec.lora_targets.get("backbone"),
+                                "a lora_trainable base needs backbone targets")
+
+    def test_new_bases_detect_from_repo_id_and_class(self):
+        self.assertEqual(detect_base("Tongyi-MAI/Z-Image-Turbo").id, "zimage")
+        self.assertEqual(detect_base("Tongyi-MAI/Z-Image").id, "zimage")
+        self.assertEqual(detect_base("krea/Krea-2-Raw").id, "krea2")
+        self.assertEqual(detect_base("krea/Krea-2-Turbo").id, "krea2")
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(
+                detect_base(_make_pipe_dir(root, "zi-weights", "ZImagePipeline")).id,
+                "zimage",
+            )
+            self.assertEqual(
+                detect_base(_make_pipe_dir(root, "krea-weights", "Krea2Pipeline")).id,
+                "krea2",
+            )
+
+    def test_new_bases_do_not_swallow_sana(self):
+        # ordering rule from the module docstring, re-checked with four rows
+        self.assertEqual(detect_base("Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers").id, "sana")
+        self.assertEqual(detect_base("Efficient-Large-Model/SANA_Video_2B_480p_diffusers").id, "sana-video")
+
+    def test_registry_order_is_newest_first(self):
+        self.assertEqual(list(TRAIN_BASE_SPECS)[:2], ["zimage", "krea2"])
+
+
+class TestQuantModes(unittest.TestCase):
+    """The shared --te_quantization / --backbone_quantization vocabulary that the
+    loader and the CLIs both read (bd s6t.7)."""
+
+    def test_bare_names_stay_bitsandbytes(self):
+        self.assertEqual(quant_backend("int8"), ("bnb", "int8"))
+        self.assertEqual(quant_backend("int4"), ("bnb", "int4"))
+
+    def test_explicit_spelling_matches_default(self):
+        self.assertEqual(quant_backend("bnb_int4"), quant_backend("int4"))
+
+    def test_torchao_widths(self):
+        self.assertEqual(quant_backend("torchao_int8"), ("torchao", "int8"))
+        self.assertEqual(quant_backend("torchao_fp8"), ("torchao", "fp8"))
+
+    def test_none_is_not_quantized(self):
+        self.assertEqual(quant_backend("none"), ("none", ""))
+
+    def test_unsupported_or_misspelled_modes_raise(self):
+        # bare fp8 is not bitsandbytes; INT8 is not a silent no-op; torchao_int16
+        # and bnb_fp8 name widths the backend does not implement
+        for bad in ("fp8", "INT8", "", "int2", "torchao_int16", "bnb_fp8"):
+            with self.subTest(mode=bad):
+                with self.assertRaises(ValueError):
+                    quant_backend(bad)
+
+    def test_registry_is_self_consistent(self):
+        for mode in VALID_QUANT_MODES:
+            backend, bits = quant_backend(mode)
+            self.assertIn(backend, ("none", "bnb", "torchao"))
+            if backend != "none":
+                self.assertTrue(bits)
 
 
 class TestSpecFor(unittest.TestCase):

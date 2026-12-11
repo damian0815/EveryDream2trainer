@@ -22,6 +22,7 @@ import os
 import random
 import re
 import time
+import traceback
 from argparse import Namespace
 
 import numpy as np
@@ -38,6 +39,7 @@ from accelerate.utils import set_seed
 import data.aspects as aspects_module
 from data.resolve_items import resolve_image_source_items
 from core.semaphore_files import (check_semaphore_file_and_unlink, WANT_SAMPLES_SEMAPHORE_FILE,
+                                  WANT_VALIDATION_SEMAPHORE_FILE,
                                   SAVE_FULL_SEMAPHORE_FILE, SAVE_FULL_AND_STOP_SEMAPHORE_FILE, STOP_SEMAPHORE_FILE,
                                   SAVE_FULL_WITH_OPTIMIZER_SEMAPHORE_FILE,
                                   SAVE_FULL_WITH_OPTIMIZER_AND_STOP_SEMAPHORE_FILE,
@@ -48,7 +50,7 @@ from utils.model_offload import unload_model_for_pause, reload_model_for_resume
 from utils import stage_dump
 from utils.stage_dump import Stage
 from core.step import (run_accumulation_loop, repeat_with_oom_handling, _dump_memory_snapshot,
-                       pause_memory_history, compute_train_process_01)
+                       pause_memory_history, compute_train_process_01, get_uniform_timesteps)
 from core.step import get_best_match_resolution, choose_effective_batch_size
 from core.loss import get_multirank_stratified_random_timesteps, build_self_flow_latents, apply_negative_loss_hinge
 from core.loss_sana import compute_sana_loss, compute_sana_dpo_loss
@@ -58,6 +60,8 @@ from core.noise_permutation import do_hungarian_noise_permutation, matched_noise
 from core.flow_match_model import TrainFlowMatchEulerDiscreteScheduler
 from core.log import setup_local_logger, log_args, do_log_step, do_log_step_optimizer, append_epoch_log, LogData
 from data.dataset import select_caption_variants
+from data.every_dream_validation import EveryDreamValidator, ValidationStepResult
+from model.bases import VALID_QUANT_MODES
 from model.sana_training_model import SanaTrainingModel, _is_dispatched, load_sana_model, save_sana_model
 from model.sana_text_encoder import encode_prompts, encode_null_prompt
 from model.training_model import TrainingVariables, find_last_checkpoint, find_last_lora, get_use_ema_decay_training
@@ -109,8 +113,9 @@ def _add_sana_args(parser) -> None:
                         help="Save transformer weights every N optimizer steps")
     parser.add_argument("--max_sequence_length", type=int, default=300,
                         help="Gemma token budget (default: 300)")
-    parser.add_argument("--te_quantization", type=str, default='none', choices=['none', 'int4', 'int8'],
-                        help="Quantization for the gemma text encoder")
+    parser.add_argument("--te_quantization", type=str, default='none', choices=list(VALID_QUANT_MODES),
+                        help="Quantization for the gemma text encoder. Bare int8/int4 use "
+                             "bitsandbytes; torchao_int8/int4/fp8 use TorchAO weight-only")
 
     # Video training arguments
     parser.add_argument("--is_video", action="store_true",
@@ -487,7 +492,165 @@ def _encoder_short_name(text_encoder: torch.nn.Module) -> str:
     return re.sub(r'[^a-zA-Z0-9_-]', '_', os.path.basename(name))
 
 
-def build_sana_data_loader(args: Namespace, seed: int, plugin_runner: PluginRunner):
+def _resolve_sana_source_items(args: Namespace) -> list:
+    """Resolve ImageSourceItems for all configured SANA resolutions (vae_resize_factor=32)."""
+    aspects_per_resolution = {
+        r: aspects_module.get_aspect_buckets(r)
+        for r in args.resolution
+    }
+    return resolve_image_source_items(args, aspects_per_resolution, vae_resize_factor=32)
+
+
+def _build_sana_validator(
+    args: Namespace,
+    image_source_items: list,
+    model: SanaTrainingModel,
+    log_writer: SummaryWriter,
+) -> tuple[EveryDreamValidator | None, list]:
+    """Create EveryDreamValidator if --validation_config is set, returning (validator, remaining_items)."""
+    if args.validation_config is None or args.validation_config == "None":
+        return None, image_source_items
+
+    default_val_bs = args.forward_slice_size[0] if args.forward_slice_size else args.batch_size
+    validator = EveryDreamValidator(
+        args.validation_config,
+        default_batch_size=default_val_bs,
+        resolution=args.resolution[0],
+        log_writer=log_writer,
+        approx_epoch_length=sum(i.multiplier for i in image_source_items) / args.batch_size,
+        vae_resize_factor=32,
+        default_motion_score=args.default_motion_score if args.is_video else 30,
+    )
+    remaining_items = validator.prepare_validation_splits(image_source_items, model=model)
+    return validator, remaining_items
+
+
+def _make_sana_validation_callbacks(
+    model: SanaTrainingModel,
+    args: Namespace,
+    device: torch.device,
+    sample_generator: SampleGenerator,
+):
+    """Build (get_conditioning, get_prediction_and_target, make_inference_pipe) for EveryDreamValidator."""
+    val_slice_size = args.forward_slice_size[0] if args.forward_slice_size else args.batch_size
+
+    def get_conditioning(captions: list[str], _batch: dict):
+        model.load_textenc_to_device(device)
+        y, y_mask = repeat_with_oom_handling(
+            initial_slice_size=val_slice_size,
+            callback=lambda sz: encode_prompts(
+                model.tokenizer,
+                model.text_encoder,
+                captions,
+                device,
+                max_sequence_length=model.max_sequence_length,
+                complex_human_instruction=model.complex_human_instruction or None,
+                dtype=model.dtype,
+                slice_size=sz,
+            ),
+            oom_log_info="OOM SANA validation text encoder encode",
+        )
+        if args.offload_text_encoder:
+            model.load_textenc_to_device('cpu')
+        return y, y_mask
+
+    def get_prediction_and_target(image: torch.Tensor, conditioning) -> ValidationStepResult:
+        y, y_mask = conditioning
+        batch_size = image.shape[0]
+        timesteps = get_uniform_timesteps(
+            batch_size=batch_size,
+            batch_share_timesteps=False,
+            device=device,
+            timesteps_ranges=[(args.timestep_start, args.timestep_end)] * batch_size,
+        )
+        timesteps = TrainFlowMatchEulerDiscreteScheduler.get_shifted_timesteps(
+            timesteps, model.noise_scheduler.timesteps
+        ).to(device)
+
+        model.load_vae_to_device(device)
+        latents = repeat_with_oom_handling(
+            initial_slice_size=val_slice_size,
+            callback=lambda sz: _encode_latents(
+                model,
+                image,
+                device,
+                slice_size=sz,
+                video_latent_norm=args.sana_video_latent_norm,
+                latent_sample=args.sana_latent_sample,
+            ),
+            oom_log_info="OOM SANA validation VAE encode",
+        )
+        if args.offload_vae:
+            model.load_vae_to_device('cpu')
+
+        noise = torch.randn_like(latents)
+        noisy_latents = model.noise_scheduler.add_noise(latents, noise, timesteps)
+
+        _, model_pred, target = repeat_with_oom_handling(
+            initial_slice_size=val_slice_size,
+            callback=lambda sz: compute_sana_loss(
+                model.transformer,
+                model.noise_scheduler,
+                latents,
+                y,
+                y_mask,
+                timesteps,
+                noise=noise,
+                slice_size=sz,
+            ),
+            oom_log_info="OOM SANA validation transformer forward",
+        )
+        return ValidationStepResult(
+            model_pred=model_pred,
+            target=target,
+            timesteps=timesteps,
+            noisy_latents=noisy_latents,
+        )
+
+    def make_inference_pipe():
+        return sample_generator.create_inference_pipe(
+            model_being_trained=model,
+            diffusers_scheduler_config=model.noise_scheduler.config,
+        )
+
+    return get_conditioning, get_prediction_and_target, make_inference_pipe
+
+
+def _run_sana_validation(
+    validator: EveryDreamValidator,
+    model: SanaTrainingModel,
+    global_step: int,
+    args: Namespace,
+    device: torch.device,
+    sample_generator: SampleGenerator,
+    context_label: str,
+) -> None:
+    """Execute one SANA validation pass, logging and continuing on exception (mirrors train.py)."""
+    get_conditioning, get_prediction_and_target, make_inference_pipe = _make_sana_validation_callbacks(
+        model=model,
+        args=args,
+        device=device,
+        sample_generator=sample_generator,
+    )
+    try:
+        validator.do_validation(
+            model=model,
+            global_step=global_step,
+            get_model_prediction_and_target_callable=get_prediction_and_target,
+            pipe_factory=make_inference_pipe,
+            get_conditioning_callable=get_conditioning,
+        )
+    except Exception as ex:
+        logging.error(f"Validation failed during {context_label}, continuing anyway. Exception: {ex}")
+        traceback.print_exc()
+
+
+def build_sana_data_loader(
+    args: Namespace,
+    seed: int,
+    plugin_runner: PluginRunner,
+    image_source_items: list | None = None,
+):
     """
     Resolves ImageSourceItems for every resolution in args.resolution, merges
     them, and returns a (EveryDreamBatch, torch DataLoader) pair.
@@ -498,10 +661,6 @@ def build_sana_data_loader(args: Namespace, seed: int, plugin_runner: PluginRunn
     from data.data_loader import DataLoaderMultiAspect
     from data.every_dream import EveryDreamBatch, build_torch_dataloader
 
-    aspects_per_resolution = {
-        r: aspects_module.get_aspect_buckets(r)
-        for r in args.resolution
-    }
     global_resolution_weights = {
         r: (args.resolution_multiplier[i] if args.resolution_multiplier else 1.0)
         for i, r in enumerate(args.resolution)
@@ -509,7 +668,8 @@ def build_sana_data_loader(args: Namespace, seed: int, plugin_runner: PluginRunn
     if any(w != 1.0 for w in global_resolution_weights.values()):
         logging.info(f"SANA data: resolution weights: {global_resolution_weights}")
 
-    image_source_items = resolve_image_source_items(args, aspects_per_resolution, vae_resize_factor=32)
+    if image_source_items is None:
+        image_source_items = _resolve_sana_source_items(args)
 
     data_loader_multi_aspect = DataLoaderMultiAspect(
         image_train_items=image_source_items,
@@ -1283,6 +1443,7 @@ def train_sana_loop(
     logdir: str,
     log_time: str | None = None,
     plugin_runner=None,
+    validator: EveryDreamValidator | None = None,
 ) -> None:
     """
     Outer training loop: epochs → batches, with periodic save and sample generation.
@@ -1357,6 +1518,10 @@ def train_sana_loop(
         steps_pbar = tqdm(data_loader, desc=f"Step")
 
         epoch_len = len(data_loader)
+        validation_steps = (
+            [] if validator is None
+            else validator.get_validation_step_indices(epoch, epoch_len)
+        )
         local_step = 0
 
         for full_batch in steps_pbar:
@@ -1416,6 +1581,23 @@ def train_sana_loop(
                 logs = do_log_step(args, ed_optimizer, log_data, logdir, log_writer, model, tv)
                 append_epoch_log(global_step=tv.global_step, epoch_pbar=epoch_pbar, gpu=gpu, log_writer=log_writer, **logs)
                 torch.cuda.empty_cache()
+
+            do_validate = bool(
+                validator and (
+                    local_step in validation_steps
+                    or check_semaphore_file_and_unlink(WANT_VALIDATION_SEMAPHORE_FILE)
+                )
+            )
+            if do_validate:
+                _run_sana_validation(
+                    validator=validator,
+                    model=model,
+                    global_step=tv.global_step,
+                    args=args,
+                    device=device,
+                    sample_generator=sample_generator,
+                    context_label=f"step {tv.global_step}",
+                )
 
             if global_step > 0 and global_step % args.save_every == 0:
                 save_path = os.path.join(logdir, f"gs{global_step}")
@@ -1705,8 +1887,22 @@ def main_sana() -> None:
             logging.warning(" * Disabling text embedding cache: textual_inversion plugin active")
             args.cache_text_embeddings = False
 
+    log_writer = SummaryWriter(log_dir=log_folder, flush_secs=20)
+
     logging.info(f"Building data loader for resolutions: {args.resolution}")
-    dataset, data_loader = build_sana_data_loader(args, seed=args.seed, plugin_runner=plugin_runner)
+    image_source_items = _resolve_sana_source_items(args)
+    validator, image_source_items = _build_sana_validator(
+        args=args,
+        image_source_items=image_source_items,
+        model=model,
+        log_writer=log_writer,
+    )
+    dataset, data_loader = build_sana_data_loader(
+        args,
+        seed=args.seed,
+        plugin_runner=plugin_runner,
+        image_source_items=image_source_items,
+    )
     dataset.text_encoder_name = _encoder_short_name(model.text_encoder)
     dataset.cache_text_embeddings = args.cache_text_embeddings
     dataset.clean_stale_embeddings = args.clean_stale_embeddings
@@ -1721,8 +1917,6 @@ def main_sana() -> None:
                 f"ema_strength_target={args.ema_strength_target} → "
                 f"ema_decay_rate={args.ema_decay_rate:.8f} over {total_number_of_steps:.0f} steps)"
             )
-
-    log_writer = SummaryWriter(log_dir=log_folder, flush_secs=20)
 
     # Dump args + optimizer config next to the TensorBoard event file
     log_args(log_writer, args, optimizer_config, log_folder, log_time)
@@ -1759,6 +1953,17 @@ def main_sana() -> None:
     )
 
     _is_main = True # multiprocess placeholder
+    if validator and not args.no_initial_validation and _is_main:
+        _run_sana_validation(
+            validator=validator,
+            model=model,
+            global_step=0,
+            args=args,
+            device=device,
+            sample_generator=sample_generator,
+            context_label="initial validation step",
+        )
+
     if _is_main and sample_generator.generate_pretrain_samples:
         _, batch = next(enumerate(data_loader))
         generate_samples(model=model, sample_generator=sample_generator,
@@ -1780,6 +1985,7 @@ def main_sana() -> None:
         logdir=log_folder,
         log_time=log_time,
         plugin_runner=plugin_runner,
+        validator=validator,
     )
 
     log_writer.close()

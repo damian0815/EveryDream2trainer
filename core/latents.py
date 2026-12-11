@@ -49,16 +49,24 @@ def _norm_shift_scale(latents: torch.Tensor, vae, dtype: torch.dtype) -> torch.T
 
 
 def _norm_wan_channel_norm(latents: torch.Tensor, vae, dtype: torch.dtype) -> torch.Tensor:
-    """Per-channel Wan normalization ``(z - latents_mean) / latents_std``.
+    """Per-channel normalization ``(z - latents_mean) / latents_std`` for VAEs
+    that ship a channel-wise mean/std instead of a scalar ``scaling_factor``
+    (AutoencoderKLWan, AutoencoderKLQwenImage).
 
     Math ported verbatim from ``train_sana.py::_wan_normalize_latents`` (s78):
     computed at the latents' own precision — the official normalizes inside
     the fp32 wrapper, so with ``--sana_video_vae_dtype fp32`` this runs in
     fp32 before the cast to the backbone dtype.
+
+    The norm axes come from ``latents.ndim``, not a hardcoded 5D view: Krea 2
+    encodes 4D image latents, where a ``(1, z, 1, 1, 1)`` view would broadcast
+    against ``(B, z, H, W)`` into a 5D ``(1, B, z, H, W)`` result instead of
+    normalizing per channel (bd s6t.6).
     """
     z_dim = vae.config.z_dim
-    mean = torch.tensor(list(vae.config.latents_mean), dtype=torch.float32).view(1, z_dim, 1, 1, 1)
-    std = torch.tensor(list(vae.config.latents_std), dtype=torch.float32).view(1, z_dim, 1, 1, 1)
+    shape = (1, z_dim) + (1,) * (latents.ndim - 2)
+    mean = torch.tensor(list(vae.config.latents_mean), dtype=torch.float32).view(shape)
+    std = torch.tensor(list(vae.config.latents_std), dtype=torch.float32).view(shape)
     mean = mean.to(latents.device, latents.dtype)
     std = std.to(latents.device, latents.dtype)
     return ((latents - mean) / std).to(dtype)
@@ -72,10 +80,16 @@ def _norm_none(latents: torch.Tensor, vae, dtype: torch.dtype) -> torch.Tensor:
 
 #: ``spec.latent_norm_kind`` (or ``latent_norm_override``) → normalizer.
 #: Values are plain functions — hence the ``_FNS`` suffix (bd s6t.3).
+#: ``wan_channel_norm`` / ``qwen_channel_norm`` are deliberately the SAME
+#: function under two names: sana-video's s78 parity docs and the
+#: ``--latent_norm`` CLI speak the Wan name, while Krea 2's VAE is
+#: ``AutoencoderKLQwenImage`` — the spec row should read like the model it
+#: describes, and the math (per-channel mean/std) is identical.
 _LATENT_NORMALIZER_FNS: dict[str, Callable[..., torch.Tensor]] = {
     "scaling_factor": _norm_scaling_factor,
     "shift_scale": _norm_shift_scale,
     "wan_channel_norm": _norm_wan_channel_norm,
+    "qwen_channel_norm": _norm_wan_channel_norm,
     "none": _norm_none,
 }
 

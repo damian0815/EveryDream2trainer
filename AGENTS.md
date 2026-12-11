@@ -65,6 +65,7 @@ Tests use `unittest.TestCase`. Integration tests skip by default unless `ED_INTE
 | DDP | `utils/distributed.py` | Wrapper, sharding, barrier |
 | Loss (SANA) | `core/loss_sana.py` | Flow-matching loss |
 | SANA video debug map | `doc/SANA_VIDEO_DEBUG.md` | Pipeline map + known deviations vs official Sana `train_video_scripts` (corruption investigation) |
+| QLoRA VRAM measurements | `doc/QLORA_VRAM.md` | Measured peak/reserved VRAM per quantization backend (bnb int4/int8, torchao int8/fp8, bf16) + `scripts/qlora_vram_probe.py` recipe |
 | Self-flow | `core/self_flow.py` | Optional distillation-like loss (opt-in via `--self_flow_config`) |
 
 ## Key quirks

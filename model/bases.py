@@ -124,6 +124,100 @@ class TrainBaseSpec:
 # precede sana: every sana-video repo name also contains the plain "sana"
 # pattern, so a reversed dict order would mis-detect video repos as image.
 TRAIN_BASE_SPECS: dict[str, TrainBaseSpec] = {
+    # ── Z-Image (Tongyi-MAI/Z-Image, /Z-Image-Turbo) ────────────────────
+    # 6.15B S3-DiT (config: dim 3840, 30 layers + 2 refiners, in_channels 16,
+    # patch 2) + Qwen3-4B encoder + the FLUX VAE (f8, 16 latent channels).
+    # Non-standard on BOTH seams, which is why it owns table entries instead of
+    # the generic ones (verified against diffusers 0.42.1):
+    #   * forward — `ZImageTransformer2DModel(x, t, cap_feats)` takes per-image
+    #     LISTS, is fed the reversed flow time (1 − σ), and predicts the
+    #     NEGATED velocity → core/loss_diffusers.py::_forward_zimage;
+    #   * conditioning — `ZImagePipeline._encode_prompt` applies the Qwen chat
+    #     template with enable_thinking, reads hidden_states[-2], and returns
+    #     UNPADDED per-prompt tensors → core/conditioning.py::_encode_zimage.
+    # Train Turbo via the frozen Ostris de-distillation adapter
+    # (--training_adapter ostris/zimage_turbo_training_adapter) so the 8-9 step
+    # distillation survives fine-tuning (bd s6t.6).
+    "zimage": TrainBaseSpec(
+        id="zimage",
+        label="Z-Image",
+        class_names=("ZImagePipeline",),
+        name_patterns=("z-image", "zimage", "z_image"),
+        pipeline_class="ZImagePipeline",
+        backbone_class="ZImageTransformer2DModel",
+        vae_class="AutoencoderKL",
+        # The public repo ships the transformer in FP32 (24.6 GB); a bf16 load
+        # halves that, and --backbone_quantization int8/int4 goes further.
+        dtype_policy="bfloat16",
+        quantize_infer=("text_encoder",),
+        quantize_trainable=("transformer",),
+        resolution_step=16,                   # vae f8 × DiT patch 2
+        latent_channels=16,
+        latent_norm_kind="shift_scale",       # FLUX VAE: (z − 0.1159) × 0.3611
+        default_latent_sample="sample",
+        conditioning_kind="zimage",
+        default_max_sequence_length=512,      # ZImagePipeline.encode_prompt default
+        forward_adapter="zimage",
+        lora_targets={"backbone": ("to_q", "to_k", "to_v", "to_out.0")},
+        capabilities=TrainCapabilities(
+            lora_trainable=True, te_trainable=False, flow_matching=True,
+            self_flow_ok=False, dpo_ok=True, teacher_distill_ok=True,
+            quantization_infer=True, quantization_trainable=True,
+        ),
+        load_error_hint=(
+            "ZImagePipeline needs diffusers >= 0.42; the checkpoint is a 24.6 GB "
+            "fp32 transformer + 8 GB Qwen3-4B encoder, so allow ~32 GB system RAM "
+            "during the quantized load."
+        ),
+    ),
+    # ── Krea 2 (krea/Krea-2-Raw) ───────────────────────────────────────
+    # ~13.1B single-stream MMDiT (dim 6144, 28 blocks, GQA 48q/12kv heads,
+    # SwiGLU 16384, learned output gate) + Qwen3-VL-4B + AutoencoderKLQwenImage
+    # (f8, 16 channels, per-channel mean/std — no scaling_factor).
+    # Conditioning rides the generic path: Krea2Pipeline.encode_prompt returns
+    # (B, N, 12, 2560) + (B, N) mask, which _coerce_encode_prompt_output reads
+    # correctly and ConditioningBatch keeps with dim 1 as the sequence axis
+    # (4D-safe padding added in s6t.6). The forward does need its own adapter:
+    # latents are patch-packed to (B, seq, 64) and the transformer demands
+    # explicit position_ids → core/loss_diffusers.py::_forward_krea2.
+    # Train RAW only; Turbo is the few-step distillate (its LoRA transfers).
+    # Attention-only targets match the sana rows; a wider adapter can add
+    # "attn.to_gate" and "ff.gate"/"ff.up"/"ff.down" — never bare "gate", which
+    # PEFT's endswith matching would also hit attn.to_gate.
+    "krea2": TrainBaseSpec(
+        id="krea2",
+        label="Krea 2",
+        class_names=("Krea2Pipeline",),
+        name_patterns=("krea2", "krea-2"),
+        pipeline_class="Krea2Pipeline",
+        backbone_class="Krea2Transformer2DModel",
+        vae_class="AutoencoderKLQwenImage",
+        # VAE stays fp32 as shipped: the Qwen-Image decoder is bf16-sensitive
+        # (same reasoning as sana-video's --sana_video_vae_dtype fp32 opt-in).
+        # Costs 0.5 GB, and --offload_vae moves it out between validations.
+        dtype_policy={"default": "bfloat16", "vae": "float32"},
+        quantize_infer=("text_encoder",),
+        quantize_trainable=("transformer",),
+        resolution_step=16,                   # vae f8 × DiT patch 2
+        latent_channels=16,
+        latent_norm_kind="qwen_channel_norm",
+        default_latent_sample="sample",
+        conditioning_kind="pipeline_encode_prompt",
+        default_max_sequence_length=512,      # Krea2Pipeline.encode_prompt default
+        forward_adapter="krea2",
+        lora_targets={"backbone": ("to_q", "to_k", "to_v", "to_out.0")},
+        capabilities=TrainCapabilities(
+            lora_trainable=True, te_trainable=False, flow_matching=True,
+            self_flow_ok=False, dpo_ok=True, teacher_distill_ok=True,
+            quantization_infer=True, quantization_trainable=True,
+        ),
+        load_error_hint=(
+            "krea/Krea-2-* repos are gated behind the Krea Community License: "
+            "accept it on https://huggingface.co/krea/Krea-2-Raw and run "
+            "`huggingface-cli login` before downloading. Train the RAW weights, "
+            "not Krea-2-Turbo. Krea2Pipeline needs diffusers >= 0.42."
+        ),
+    ),
     # s78 parity: wan channel norm, posterior "mode" latents, flow shift 3.0,
     # bf16 pipeline load with opt-in true-fp32 Wan VAE reload (the fp32 reload
     # is loader behaviour gated on --sana_video_vae_dtype, NOT a dtype_policy
@@ -192,6 +286,59 @@ TRAIN_BASE_SPECS: dict[str, TrainBaseSpec] = {
         ),
     ),
 }
+
+
+#: Accepted values for ``--te_quantization`` / ``--backbone_quantization``.
+#:
+#: The bare ``int8``/``int4`` spellings are the original bitsandbytes vocabulary
+#: (bd s6t.2) and keep working unchanged; ``bnb_*`` is the explicit spelling of the
+#: same thing. ``torchao_*`` selects TorchAO weight-only configs, which differ from
+#: bnb in two ways that matter to a trainer: they run real int8/fp8 GEMMs instead
+#: of dequantizing per matmul, and they are the format pre-quantized community
+#: repos ship in (e.g. mzbac/Z-Image-Turbo-8bit). Verified trainable — finite LoRA
+#: gradients through the frozen base — for ``torchao_int8`` and ``torchao_fp8`` on
+#: torchao 0.18 / CUDA sm_120. ``torchao_int4`` needs Meta's ``mslk`` kernels and
+#: fails at load without them.
+VALID_QUANT_MODES: tuple[str, ...] = (
+    "none",
+    "int8", "int4",
+    "bnb_int8", "bnb_int4",
+    "torchao_int8", "torchao_int4", "torchao_fp8",
+)
+
+#: Which widths each backend implements, so ``quant_backend`` can reject a typo at
+#: argument-parse time rather than deep inside ``from_pretrained``.
+_QUANT_BITS: dict[str, tuple[str, ...]] = {
+    "bnb": ("int8", "int4"),
+    "torchao": ("int8", "int4", "fp8"),
+}
+
+
+def quant_backend(mode: str) -> tuple[str, str]:
+    """Split a ``--*_quantization`` value into ``(backend, bits)``.
+
+    ``"none"`` → ``("none", "")``. Unknown modes raise ``ValueError`` listing the
+    valid set. Pure string logic, so it lives here: the CLI and the loader share
+    one vocabulary without either importing torch (see the module docstring).
+    """
+    if mode == "none":
+        return "none", ""
+    if mode in ("int8", "int4"):
+        backend, bits = "bnb", mode
+    elif mode.startswith("bnb_"):
+        backend, bits = "bnb", mode[len("bnb_"):]
+    elif mode.startswith("torchao_"):
+        backend, bits = "torchao", mode[len("torchao_"):]
+    else:
+        raise ValueError(
+            f"Unknown quantization mode {mode!r} (valid: {', '.join(VALID_QUANT_MODES)})"
+        )
+    if bits not in _QUANT_BITS[backend]:
+        raise ValueError(
+            f"Quantization backend {backend!r} does not implement {bits!r} "
+            f"(valid for {backend}: {', '.join(_QUANT_BITS[backend])})"
+        )
+    return backend, bits
 
 
 def spec_for(base_id: str) -> TrainBaseSpec:

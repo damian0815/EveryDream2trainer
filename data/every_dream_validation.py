@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import traceback
@@ -192,27 +193,62 @@ def get_random_split(items: list, split_proportion: float, batch_size: int) \
     remaining_items = list(items_copy[split_item_count:])
     return split_items, remaining_items
 
-def disable_multiplier_and_flip(items: list[ImageTrainItem]) -> Generator[ImageTrainItem, None, None]:
+def _get_model_device(model) -> torch.device:
+    """Return the primary device for either TrainingModel or DiffusersTrainingModel."""
+    if hasattr(model, "device"):
+        return model.device
+    return model.unet.device
+
+
+def _get_default_conditioning(caption_str: list[str], batch: dict, model: TrainingModel) -> Conditioning:
+    """Default SD/SDXL CLIP conditioning used when no custom conditioning callable is supplied."""
+    encoder_hidden_states, encoder_pooled_embeds, encoder_2_hidden_states, encoder_2_pooled_embeds = get_text_conditioning(
+        caption_str, model, args=None
+    )
+    if model.is_sdxl:
+        add_time_ids = batch["add_time_ids"].to(encoder_hidden_states.device)
+        return Conditioning.sdxl_conditioning(
+            text_encoder_hidden_states=encoder_hidden_states,
+            text_encoder_pooled_embeds=encoder_pooled_embeds,
+            text_encoder_2_hidden_states=encoder_2_hidden_states,
+            text_encoder_2_pooled_embeds=encoder_2_pooled_embeds,
+            add_time_ids=add_time_ids
+        )
+    return Conditioning.sd12_conditioning(
+        text_encoder_hidden_states=encoder_hidden_states,
+        text_encoder_pooled_embeds=encoder_pooled_embeds
+    )
+
+
+def disable_multiplier_and_flip(items: list) -> Generator:
     for i in items:
-        yield ImageTrainItem(image=i.image, caption=i.caption, aspects=i.aspects, pathname=i.pathname, flip_p=0, multiplier=1)
+        item = copy.deepcopy(i)
+        item.multiplier = 1
+        if hasattr(item, "base_multiplier"):
+            item.base_multiplier = 1
+        if hasattr(item, "flip_p"):
+            item.flip_p = 0.0
+        elif hasattr(item, "flip"):
+            item.flip = T.RandomHorizontalFlip(p=0.0)
+        yield item
 
 
-def _resolve_to_train_items(items: list, resolution: int) -> list[ImageTrainItem]:
+def _resolve_to_train_items(items: list, resolution: int, allow_undersized: bool = False) -> list[ImageTrainItem]:
     """
     Convert a list that may contain either ImageSourceItem or ImageTrainItem objects
     into a list of ImageTrainItem objects resolved at the given resolution.
 
     ImageTrainItem objects are passed through unchanged.
     ImageSourceItem objects are resolved via make_resolved_item().
-    Items that are not feasible for the given resolution are skipped with a warning.
+    Items that are not feasible for the given resolution are skipped with a warning
+    unless allow_undersized is True.
     """
     from data.image_train_item import ImageSourceItem
-    import copy
     result = []
     for item in items:
         if isinstance(item, ImageSourceItem):
             opt = item.resolution_options.get(resolution)
-            if opt is None or not opt.is_feasible:
+            if opt is None or (not allow_undersized and not opt.is_feasible):
                 logging.warning(
                     f"Validation: {item.pathname} is not feasible at resolution {resolution}; "
                     f"skipping from validation split."
@@ -267,10 +303,14 @@ class EveryDreamValidator:
                  default_batch_size: int,
                  resolution: int,
                  log_writer: SummaryWriter,
-                 approx_epoch_length: int=None
+                 approx_epoch_length: int=None,
+                 vae_resize_factor: int = 8,
+                 default_motion_score: int = 30,
     ):
         self.validation_datasets = []
         self.log_writer = log_writer
+        self.vae_resize_factor = vae_resize_factor
+        self.default_motion_score = default_motion_score
         self._lpips_fn_cache = None
         self._anomaly_model_cache = None
         self._clip_model_cache = None
@@ -507,8 +547,9 @@ class EveryDreamValidator:
     @torch.no_grad()
     def do_validation(self, model: TrainingModel, global_step: int,
                       get_model_prediction_and_target_callable: Callable[
-                                         [torch.Tensor, Conditioning], ValidationStepResult],
-                      pipe_factory: Optional[Callable[[], any]] = None):
+                                         [torch.Tensor, Any], ValidationStepResult],
+                      pipe_factory: Optional[Callable[[], any]] = None,
+                      get_conditioning_callable: Optional[Callable[[list[str], dict], Any]] = None):
 
         unet_was_training = model.unet.training
         text_encoder_was_training = model.text_encoder.training
@@ -523,7 +564,8 @@ class EveryDreamValidator:
                 mean_loss = self._calculate_validation_loss(model, logging_tag=dataset.name,
                                                             dataloader=dataset.dataloader,
                                                             get_model_prediction_and_target=get_model_prediction_and_target_callable,
-                                                            global_step=global_step)
+                                                            global_step=global_step,
+                                                            get_conditioning=get_conditioning_callable)
                 mean_loss_accumulator += mean_loss
                 self.log_writer.add_scalar(tag=f"val/{dataset.name}",
                                            scalar_value=mean_loss,
@@ -552,11 +594,14 @@ class EveryDreamValidator:
                     model.text_encoder_2.train()
 
     def _calculate_validation_loss(self, model, logging_tag, dataloader, get_model_prediction_and_target: Callable[
-        [torch.Tensor, Conditioning], ValidationStepResult],
-                                   global_step: int = 0) -> float:
+        [torch.Tensor, Any], ValidationStepResult],
+                                   global_step: int = 0,
+                                   get_conditioning: Optional[Callable[[list[str], dict], Any]] = None) -> float:
 
         clip_model = None
         clip_tokenizer = None
+        model_device = _get_model_device(model)
+        warned_video_decode = False
         try:
             with torch.no_grad(), isolate_rng():
                 random.seed(self.seed)
@@ -574,10 +619,10 @@ class EveryDreamValidator:
                 need_pixel_decode = self.compute_perceptual_metrics or self.clip_score_enabled
 
                 if self.compute_perceptual_metrics:
-                    lpips_fn = self._get_lpips_fn(model.unet.device)
+                    lpips_fn = self._get_lpips_fn(model_device)
 
                 if self.clip_score_enabled:
-                    clip_model, clip_tokenizer = self._get_clip_model(model.unet.device)
+                    clip_model, clip_tokenizer = self._get_clip_model(model_device)
 
                 steps_pbar = tqdm(range(len(dataloader)), position=1, leave=False)
                 steps_pbar.set_description(f"{Fore.LIGHTCYAN_EX}Validate ({logging_tag}){Style.RESET_ALL}")
@@ -588,23 +633,10 @@ class EveryDreamValidator:
 
                         caption_str = batch["captions"][key]
 
-                        encoder_hidden_states, encoder_pooled_embeds, encoder_2_hidden_states, encoder_2_pooled_embeds = get_text_conditioning(
-                            caption_str, model, args=None
-                        )
-                        if model.is_sdxl:
-                            add_time_ids = batch["add_time_ids"].to(encoder_hidden_states.device)
-                            conditioning = Conditioning.sdxl_conditioning(
-                                text_encoder_hidden_states=encoder_hidden_states,
-                                text_encoder_pooled_embeds=encoder_pooled_embeds,
-                                text_encoder_2_hidden_states=encoder_2_hidden_states,
-                                text_encoder_2_pooled_embeds=encoder_2_pooled_embeds,
-                                add_time_ids=add_time_ids
-                            )
+                        if get_conditioning is not None:
+                            conditioning = get_conditioning(caption_str, batch)
                         else:
-                            conditioning = Conditioning.sd12_conditioning(
-                                text_encoder_hidden_states=encoder_hidden_states,
-                                text_encoder_pooled_embeds=encoder_pooled_embeds
-                            )
+                            conditioning = _get_default_conditioning(caption_str, batch, model)
 
                         step_result = get_model_prediction_and_target(batch["image"], conditioning)
                         model_pred = step_result.model_pred
@@ -614,8 +646,9 @@ class EveryDreamValidator:
 
                         loss = F.mse_loss(model_pred.float(), target.float(), reduction="mean")
 
-                        # per-sample signed residuals (mean over C,H,W) → shape [B]
-                        residuals = (model_pred.float() - target.float()).mean(dim=(1, 2, 3))
+                        # per-sample signed residuals (mean over all non-batch dims) → shape [B]
+                        reduce_dims = tuple(range(1, model_pred.ndim))
+                        residuals = (model_pred.float() - target.float()).mean(dim=reduce_dims)
                         all_residuals.extend(residuals.detach().clone().cpu().tolist())
 
                         # normalise timesteps to [0,1]; they may be raw scheduler integers (0–1000) or floats
@@ -623,37 +656,48 @@ class EveryDreamValidator:
                         all_timesteps.extend(t_norm.detach().clone().cpu().tolist())
 
                         if need_pixel_decode:
-                            # one-step x̂₀: x̂₀ = x_noisy - σ_t · v_pred
-                            sigma_t = t_norm.to(noisy_latents.device).to(noisy_latents.dtype).view(-1, 1, 1, 1)
-                            x0_pred_latents = noisy_latents - sigma_t * model_pred.to(noisy_latents.dtype)
+                            if noisy_latents.ndim != 4:
+                                if not warned_video_decode:
+                                    logging.warning("Validation: skipping 2D perceptual/CLIP pixel decode for non-4D (video) latents.")
+                                    warned_video_decode = True
+                            else:
+                                # one-step x̂₀: x̂₀ = x_noisy - σ_t · v_pred
+                                sigma_t = t_norm.to(noisy_latents.device).to(noisy_latents.dtype).view(-1, 1, 1, 1)
+                                x0_pred_latents = noisy_latents - sigma_t * model_pred.to(noisy_latents.dtype)
 
-                            scaling_factor = 0.13025 if model.is_sdxl else 0.18215
-                            decoded = model.vae.decode(
-                                x0_pred_latents.to(dtype=model.vae.dtype) / scaling_factor,
-                                return_dict=False
-                            )[0]
-                            pixel_pred = torch.clamp(decoded, -1.0, 1.0)
-
-                            pixel_real = batch["image"].to(pixel_pred.device, dtype=pixel_pred.dtype)
-                            if pixel_real.shape[-2:] != pixel_pred.shape[-2:]:
-                                pixel_real = F.interpolate(pixel_real, size=pixel_pred.shape[-2:],
-                                                           mode='bilinear', align_corners=False)
-
-                            if self.compute_perceptual_metrics:
-                                lpips_val = lpips_fn(pixel_pred, pixel_real).mean().item()
-                                all_lpips.append(lpips_val)
-                                ssim_val = _ssim(pixel_pred, pixel_real)
-                                all_ssim.append(ssim_val)
-
-                            if self.clip_score_enabled:
-                                clip_score = _compute_clip_score_batch(
-                                    pixel_pred, caption_str,
-                                    clip_model, clip_tokenizer,
-                                    model.unet.device
+                                if hasattr(model, "load_vae_to_device"):
+                                    model.load_vae_to_device(model_device)
+                                scaling_factor = (
+                                    getattr(getattr(model.vae, "config", None), "scaling_factor", None)
+                                    or (0.13025 if model.is_sdxl else 0.18215)
                                 )
-                                all_clip_scores.append(clip_score)
+                                vae_dtype = next(model.vae.parameters()).dtype
+                                decoded = model.vae.decode(
+                                    x0_pred_latents.to(dtype=vae_dtype) / scaling_factor,
+                                    return_dict=False
+                                )[0]
+                                pixel_pred = torch.clamp(decoded, -1.0, 1.0)
 
-                            del x0_pred_latents, decoded, pixel_pred, pixel_real
+                                pixel_real = batch["image"].to(pixel_pred.device, dtype=pixel_pred.dtype)
+                                if pixel_real.shape[-2:] != pixel_pred.shape[-2:]:
+                                    pixel_real = F.interpolate(pixel_real, size=pixel_pred.shape[-2:],
+                                                               mode='bilinear', align_corners=False)
+
+                                if self.compute_perceptual_metrics:
+                                    lpips_val = lpips_fn(pixel_pred, pixel_real).mean().item()
+                                    all_lpips.append(lpips_val)
+                                    ssim_val = _ssim(pixel_pred, pixel_real)
+                                    all_ssim.append(ssim_val)
+
+                                if self.clip_score_enabled:
+                                    clip_score = _compute_clip_score_batch(
+                                        pixel_pred, caption_str,
+                                        clip_model, clip_tokenizer,
+                                        model_device
+                                    )
+                                    all_clip_scores.append(clip_score)
+
+                                del x0_pred_latents, decoded, pixel_pred, pixel_real
 
                         del target, model_pred, conditioning, noisy_latents
                         loss_step = loss.detach().item()
@@ -726,7 +770,7 @@ class EveryDreamValidator:
         if not run_anomaly and not run_fdd:
             return
 
-        device = model.unet.device
+        device = _get_model_device(model)
         n_images_needed = max(
             self.anomaly_max_images if run_anomaly else 0,
             self.fdd_n_images       if run_fdd     else 0,
@@ -772,7 +816,8 @@ class EveryDreamValidator:
 
         _to_tensor = T.ToTensor()
         pipe = pipe_factory()
-        pipe.to(device)
+        if getattr(model, "spec", None) is None:
+            pipe.to(device)
         pipe.set_progress_bar_config(disable=True)
         images_done = 0
 
@@ -949,11 +994,23 @@ class EveryDreamValidator:
             flip_p=0.0,
             seed=self.seed,
         )
-        val_items = resolver.resolve_root(val_data_root, args, self.resolution, args.aspects)
-        for i in val_items:
-            if i.error is not None:
-                logging.warning(f" * Skipping invalid validation image {i.pathname}: {repr(i.error)}")
-        val_items = [i for i in val_items if i.error is None]
+        if self.vae_resize_factor != 8:
+            aspects_per_res = {self.resolution: args.aspects}
+            source_items = resolver.resolve_sources(
+                val_data_root, args, aspects_per_res, vae_resize_factor=self.vae_resize_factor
+            )
+            for i in source_items:
+                if i.error is not None:
+                    logging.warning(f" * Skipping invalid validation image {i.pathname}: {repr(i.error)}")
+            source_items = [i for i in source_items if i.error is None]
+            val_items = _resolve_to_train_items(source_items, self.resolution, allow_undersized=True)
+            val_items = list(disable_multiplier_and_flip(val_items))
+        else:
+            val_items = resolver.resolve_root(val_data_root, args, self.resolution, args.aspects)
+            for i in val_items:
+                if i.error is not None:
+                    logging.warning(f" * Skipping invalid validation image {i.pathname}: {repr(i.error)}")
+            val_items = [i for i in val_items if i.error is None]
         val_items.sort(key=lambda i: i.pathname)
         random.shuffle(val_items)
         return val_items
@@ -976,5 +1033,6 @@ class EveryDreamValidator:
             rotation_degrees=0,
             plugin_runner=empty_plugin_runner,
             normalize_image=True,
+            default_motion_score=self.default_motion_score,
         )
         return ed_batch
