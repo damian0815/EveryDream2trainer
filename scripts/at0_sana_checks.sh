@@ -19,6 +19,21 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 say() { echo "[$(date +%T)] $*" | tee -a "$LOG"; }
 
+# Zombie CUDA contexts from killed runs OOM everything (bd at0 reruns):
+# kill strays, then refuse to launch until the GPU is actually free.
+wait_gpu_free() {
+  pkill -9 -f "train_sana.py" 2>/dev/null
+  local i
+  for i in $(seq 1 24); do
+    local used
+    used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+    [ "${used:-99999}" -lt 500 ] && return 0
+    say "GPU busy (${used}MiB) — waiting for strays to die..."
+    sleep 5
+  done
+  say "WARN: GPU still busy after 120s, proceeding anyway"
+}
+
 say "=== pre: env check + synthetic data + weight snapshots ==="
 $PY -c "import torch,diffusers,transformers,av,tensorboard,pynvml,ftfy;print('env ok', torch.__version__, torch.cuda.is_available())" 2>&1 | tee -a "$LOG" \
   || { say "ENV-FAIL"; exit 1; }
@@ -32,11 +47,13 @@ EOF
 
 # ---------------------------------------------------------------- CHECK 2 --
 say "=== CHECK 2: int4 TE + true fp32 video VAE (g12.7 contract) ==="
+wait_gpu_free
 $PY train_sana.py --config train_sana_video.json --is_video \
     --model_id "$VIDEO" --data_root "$VDATA" --logdir logs/at0_int4 \
     --max_steps 1 --seed 0 --param_drift_every 0 \
     --te_quantization int4 --sana_video_vae_dtype fp32 \
     --gradient_checkpointing \
+    --num_dataloader_workers 0 \
     --sample_prompts '' --validation_config None \
     --debug_dump_dir dumps/at0_int4 >>"$LOG" 2>&1
 if [ $? -eq 0 ] \
@@ -62,12 +79,13 @@ cat > "$AT0/train_sana_img.json" <<JSON
   "save_every": 1, "project_name": "at0_lora"
 }
 JSON
+wait_gpu_free
 $PY train_sana.py --config "$AT0/train_sana_img.json" \
     --model_id "$IMG" --data_root "$IDATA" --logdir logs/at0_lora \
     --max_steps 1 --seed 0 --lora --save_every 1 \
     --sample_prompts '' --validation_config None \
     >>"$LOG" 2>&1
-SAVED_LORA=$(find logs/at0_lora -type d -name "gs1" | head -1)
+SAVED_LORA=$(dirname "$(find logs/at0_lora -name "pytorch_lora_weights.safetensors" | sort | tail -1)" 2>/dev/null)
 if [ -n "$SAVED_LORA" ] && [ -f "$SAVED_LORA/pytorch_lora_weights.safetensors" ]; then
   say "producer wrote $SAVED_LORA"
   $PY train_sana.py --config "$AT0/train_sana_img.json" \
@@ -115,11 +133,13 @@ print("teacher ckpt written:", out, len(dict(t.state_dict())), "tensors")
 EOF
 fi
 say "teacher checkpoint: $TFILE ($(du -h "$TFILE" 2>/dev/null | cut -f1))"
+wait_gpu_free
 $PY train_sana.py --config train_sana_video.json --is_video \
     --model_id "$VIDEO" --data_root "$VDATA" --logdir logs/at0_teacher \
     --max_steps 1 --seed 0 --param_drift_every 0 \
     --teacher "$TFILE" --teacher_model_id "$VIDEO" \
     --batch_size 1 --resolution 384 --gradient_checkpointing \
+    --num_dataloader_workers 0 \
     --te_quantization none \
     --sample_prompts '' --validation_config None \
     >>"$LOG" 2>&1 \
