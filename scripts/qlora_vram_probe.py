@@ -160,6 +160,7 @@ def build_args(cfg) -> argparse.Namespace:
         disable_textenc_training=True,
         te_quantization=cfg.te_quantization,
         backbone_quantization=cfg.backbone_quantization,
+        pipeline_max_memory=cfg.pipeline_max_memory,
         training_adapter=cfg.training_adapter,
         gradient_checkpointing=not cfg.no_grad_checkpointing,
         trust_remote_code=False,
@@ -294,6 +295,9 @@ def parse_args():
     p.add_argument("--model-id", default=None, help="HF repo id or local pipeline dir")
     p.add_argument("--backbone-quantization", default="none", choices=list(VALID_QUANT_MODES))
     p.add_argument("--te-quantization", default="none", choices=list(VALID_QUANT_MODES))
+    p.add_argument("--pipeline-max-memory", default=None,
+                   help="max_memory budget for pipeline placement: bare size ('40GiB') "
+                        "or JSON, e.g. '{\"cpu\": \"40GiB\"}' (bd 955)")
     p.add_argument("--resolution", type=int, default=1024,
                    help="square synthetic image side (snapped by the VAE, not bucketed)")
     p.add_argument("--batch-size", type=int, default=1)

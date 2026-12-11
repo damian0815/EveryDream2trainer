@@ -41,6 +41,7 @@ from model.diffusers_training_model import (
     _is_dispatched,
     _split_adapter_path,
     load_diffusers_model,
+    parse_pipeline_max_memory,
     save_diffusers_lora,
     save_diffusers_model,
 )
@@ -461,6 +462,84 @@ class TestLoadDiffusersModel(unittest.TestCase):
         with _FakeRegistry(FakeSanaVideoPipeline=_RecordingVideoPipeline):
             model = load_diffusers_model(base_args(is_video=True, sana_flow_shift=1.0), VIDEO_SPEC)
         self.assertEqual(model.noise_scheduler.shift, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# --pipeline_max_memory (bd 955)
+# ---------------------------------------------------------------------------
+
+class TestParsePipelineMaxMemory(unittest.TestCase):
+
+    def test_none_and_empty(self):
+        self.assertIsNone(parse_pipeline_max_memory(None))
+        self.assertIsNone(parse_pipeline_max_memory(""))
+        self.assertIsNone(parse_pipeline_max_memory("   "))
+
+    def test_bare_size_is_cpu_budget(self):
+        self.assertEqual(parse_pipeline_max_memory("40GiB"), {"cpu": "40GiB"})
+
+    def test_json_object_normalizes_keys(self):
+        got = parse_pipeline_max_memory('{"cpu": "40GiB", "0": "15GiB"}')
+        self.assertEqual(got, {"cpu": "40GiB", 0: "15GiB"})
+
+    def test_int_bytes_value_allowed(self):
+        self.assertEqual(parse_pipeline_max_memory('{"cpu": 1000000}'), {"cpu": 1000000})
+
+    def test_bad_json_raises(self):
+        with self.assertRaises(ValueError):
+            parse_pipeline_max_memory("{oops")
+
+    def test_bad_key_raises(self):
+        with self.assertRaises(ValueError):
+            parse_pipeline_max_memory('{"gpu0": "1GiB"}')
+
+    def test_bad_size_value_raises(self):
+        for bad in ("40", '{"cpu": "lots"}', '{"cpu": true}', '{"cpu": [1]}'):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_pipeline_max_memory(bad)
+
+
+class TestPipelineMaxMemoryThreading(unittest.TestCase):
+
+    def test_absent_by_default(self):
+        with _FakeRegistry(FakeSanaPipeline=_RecordingPipeline):
+            load_diffusers_model(base_args(), QLORA_SPEC)
+        self.assertNotIn("max_memory", _RecordingPipeline.from_pretrained_calls[0])
+
+    def test_quantized_load_threads_dict(self):
+        with _FakeRegistry(FakeSanaPipeline=_RecordingPipeline):
+            load_diffusers_model(
+                base_args(te_quantization="int4", pipeline_max_memory='{"cpu": "40GiB"}'),
+                QLORA_SPEC)
+        call = _RecordingPipeline.from_pretrained_calls[0]
+        self.assertEqual(call["max_memory"], {"cpu": "40GiB"})
+        self.assertIn("quantization_config", call)
+        self.assertEqual(call["device_map"], "balanced")
+
+    def test_unquantized_load_forces_dispatch(self):
+        with _FakeRegistry(FakeSanaPipeline=_RecordingPipeline):
+            load_diffusers_model(base_args(pipeline_max_memory="40GiB"), QLORA_SPEC)
+        call = _RecordingPipeline.from_pretrained_calls[0]
+        self.assertEqual(call["max_memory"], {"cpu": "40GiB"})
+        self.assertEqual(call["device_map"], "balanced")
+        self.assertNotIn("quantization_config", call)
+
+    def test_meta_error_gets_actionable_hint_only_when_quantized(self):
+        boom = RuntimeError("Tensor.item() cannot be called on meta tensors")
+
+        def _try(**extra):
+            with _FakeRegistry(FakeSanaPipeline=_RecordingPipeline), \
+                    mock.patch.object(_RecordingPipeline, "from_pretrained",
+                                      side_effect=boom):
+                with self.assertRaises(RuntimeError) as cm:
+                    load_diffusers_model(base_args(**extra), QLORA_SPEC)
+            return str(cm.exception)
+
+        quantized = _try(te_quantization="int4")
+        self.assertIn("--pipeline_max_memory", quantized)
+        self.assertIn("torchao", quantized)
+        plain = _try()
+        self.assertNotIn("--pipeline_max_memory", plain)
 
     def test_te_quantization_builds_pipeline_level_config(self):
         with _FakeRegistry(FakeSanaPipeline=_RecordingPipeline):

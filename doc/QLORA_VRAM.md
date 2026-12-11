@@ -139,6 +139,15 @@ enough system RAM for `balanced` to skip CPU-offload** — on small-RAM hosts us
 `torchao_*` TE quantization or a bigger box (bd at0 SANA checks 2/4 ride this
 exact path).
 
+**Workaround added (bd 955):** `--pipeline_max_memory` (train_sana.py) /
+`--pipeline-max-memory` (probe) passes an explicit budget to
+`from_pretrained(max_memory=...)` — bare size = CPU budget (`40GiB`), or JSON
+(`'{"cpu": "40GiB", "0": "15GiB"}'`) — so `balanced` sizes placement from that
+instead of free RAM, and skips the offload branch when the pipeline genuinely
+fits. It cannot manufacture RAM: if the bf16 footprint exceeds physical memory
+bnb TE still won't load there — that's the upstream bug, and the loader's error
+hint now names both escapes.
+
 ---
 
 ## What these numbers do **not** include
@@ -204,7 +213,8 @@ python scripts/qlora_vram_probe.py --base zimage \
 Useful flags: `--backbone-quantization {none,int8,int4,bnb_int8,bnb_int4,torchao_int8,torchao_int4,torchao_fp8}`,
 `--no-grad-checkpointing` (sizes what checkpointing saves), `--free-te` (emulates
 cached prompt embeddings), `--batch-size`, `--resolution`, `--training-adapter`
-(frozen de-distillation LoRA, e.g. `ostris/zimage_turbo_training_adapter`).
+(frozen de-distillation LoRA, e.g. `ostris/zimage_turbo_training_adapter`),
+`--pipeline-max-memory` (explicit dispatch budget, bd 955).
 
 Each run prints `STAGE name=<stage> alloc=… peak_alloc=… peak_reserved=…` lines plus a
 `WEIGHTS` census whose `storage=` field is the proof the quantizer actually applied

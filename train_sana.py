@@ -116,6 +116,12 @@ def _add_sana_args(parser) -> None:
     parser.add_argument("--te_quantization", type=str, default='none', choices=list(VALID_QUANT_MODES),
                         help="Quantization for the gemma text encoder. Bare int8/int4 use "
                              "bitsandbytes; torchao_int8/int4/fp8 use TorchAO weight-only")
+    parser.add_argument("--pipeline_max_memory", type=str, default=None,
+                        help="Explicit memory budget for quantized pipeline placement, forwarded to "
+                             "from_pretrained(max_memory=...). Bare size sets the CPU budget ('40GiB'); "
+                             "JSON maps devices: '{\"cpu\": \"40GiB\", \"0\": \"15GiB\"}'. Use on small-RAM "
+                             "hosts so 'balanced' dispatch does not CPU-offload (where bitsandbytes "
+                             "modules crash on meta quant-state, bd 955)")
 
     # Video training arguments
     parser.add_argument("--is_video", action="store_true",

@@ -29,6 +29,7 @@ import copy
 import json
 import logging
 import os
+import re
 import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -606,6 +607,57 @@ def _build_quant_mapping(args, spec: TrainBaseSpec) -> dict:
     return mapping
 
 
+def parse_pipeline_max_memory(value):
+    """Parse --pipeline_max_memory into an accelerate max_memory dict.
+
+    Accepts None/"" (-> None), a bare size for the CPU budget ("40GiB"), or a
+    JSON object of device -> budget: '{"cpu": "40GiB", "0": "15GiB"}'. Budgets
+    are int bytes or a size string like 512MB / 40GiB (units pass to
+    accelerate unchanged). Keys must be "cpu", "cuda", or a device index.
+    Raises ValueError (loudly, with an example) on anything else.
+    """
+    if value is None or str(value).strip() == "":
+        return None
+    text = str(value).strip()
+    if text.startswith("{"):
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                '--pipeline_max_memory is not valid JSON: ' + str(exc) +
+                '. Example: \'{"cpu": "40GiB"}\'') from exc
+        if not isinstance(raw, dict):
+            raise ValueError(
+                '--pipeline_max_memory JSON must be an object mapping device -> '
+                'budget, e.g. \'{"cpu": "40GiB", "0": "15GiB"}\'')
+    else:
+        raw = {"cpu": text}  # bare size = CPU budget shorthand
+
+    size_re = re.compile(r"^\d+(\.\d+)?\s*(K|M|G|T)i?B$", re.IGNORECASE)
+    parsed = {}
+    for key, budget in raw.items():
+        if isinstance(key, int) and not isinstance(key, bool):
+            norm_key = key
+        elif isinstance(key, str) and key.strip().isdigit():
+            norm_key = int(key)
+        elif isinstance(key, str) and key.strip().lower() in ("cpu", "cuda"):
+            norm_key = key.strip().lower()
+        else:
+            raise ValueError(
+                f"--pipeline_max_memory key {key!r} must be 'cpu', 'cuda', or a "
+                "device index")
+        if isinstance(budget, bool) or not isinstance(budget, (int, str)):
+            raise ValueError(
+                f"--pipeline_max_memory budget for {key!r} must be int bytes or a "
+                'size string like "40GiB"')
+        if isinstance(budget, str) and not size_re.match(budget.strip()):
+            raise ValueError(
+                f"--pipeline_max_memory budget {budget!r} for {key!r} is not a size "
+                '(expected e.g. "40GiB", "40960MB", or int bytes)')
+        parsed[norm_key] = budget
+    return parsed or None
+
+
 def _load_diffusers_pipeline(args, spec: TrainBaseSpec):
     """from_pretrained the spec's pipeline class with dtype policy, remote-code
     opt-in gate, and optional pipeline-level quantization."""
@@ -632,6 +684,19 @@ def _load_diffusers_pipeline(args, spec: TrainBaseSpec):
         kwargs["quantization_config"] = PipelineQuantizationConfig(quant_mapping=quant_mapping)
         kwargs["device_map"] = "balanced"
 
+    # Explicit placement budget (bd 955): without it, "balanced" sizes the map
+    # from whatever system RAM is free, and hosts whose RAM is below the
+    # pipeline footprint get pushed into the CPU-offload branch (components
+    # left on meta, materialized per-forward) — the branch where bitsandbytes
+    # modules crash at dispatch (meta quant_state x state_dict probe). A
+    # user-supplied max_memory asserts a real budget instead. Applies to the
+    # quantized path; on an unquantized load it also opts into dispatch, which
+    # _is_dispatched() guards already handle.
+    max_memory = parse_pipeline_max_memory(getattr(args, "pipeline_max_memory", None))
+    if max_memory is not None:
+        kwargs["max_memory"] = max_memory
+        kwargs.setdefault("device_map", "balanced")
+
     if spec.custom_pipeline:
         from diffusers import DiffusionPipeline
         pipeline_cls = DiffusionPipeline
@@ -646,6 +711,21 @@ def _load_diffusers_pipeline(args, spec: TrainBaseSpec):
         pipe = pipeline_cls.from_pretrained(args.model_id, **kwargs)
     except Exception as exc:
         hint = f" | {spec.load_error_hint}" if spec.load_error_hint else ""
+        # Known upstream trap (bd 955, bnb#1525 family): bitsandbytes modules
+        # dispatch off meta quant-state tensors when device_map left components
+        # CPU-offloaded (host RAM below pipeline footprint). Name the escape
+        # routes instead of leaving a raw meta-tensor traceback.
+        if quant_mapping and "meta tensor" in str(exc).lower():
+            hint += (" | If this host's system RAM is smaller than the pipeline's "
+                     "bf16 footprint, 'balanced' dispatch CPU-offloads components "
+                     "(left on meta) and bitsandbytes crashes there (known upstream "
+                     "bug). Fix: raise the budget with --pipeline_max_memory "
+                     '(e.g. \'{"cpu": "40GiB"}\'), or switch the affected *_quantization '
+                     "mode to torchao_int8/torchao_fp8, which survive offload.")
+        elif quant_mapping and re.search(r"out of memory|CUDA OOM", str(exc), re.IGNORECASE):
+            hint += (" | Quantized loading is VRAM-sensitive: components are placed "
+                     "during load and never moved — shrink --resolution/batch, free "
+                     "other GPU processes, or use a smaller quantization mode.")
         raise RuntimeError(f"Failed to load {spec.pipeline_class} from {args.model_id!r}: {exc}{hint}") from exc
 
     return pipe
