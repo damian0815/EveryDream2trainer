@@ -26,3 +26,4 @@ notebooks
 .beads/proxieddb/
 *.gate.lock*
 remote_downloads/
+.DS_Store
