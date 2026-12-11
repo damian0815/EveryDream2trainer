@@ -14,6 +14,8 @@ IMG=Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers
 VDATA=$AT0/vdata
 IDATA=$AT0/idata
 cd "$REPO"
+# 16GB card: allocator fragmentation is what OOMed check 2's first pass.
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 say() { echo "[$(date +%T)] $*" | tee -a "$LOG"; }
 
@@ -34,6 +36,7 @@ $PY train_sana.py --config train_sana_video.json --is_video \
     --model_id "$VIDEO" --data_root "$VDATA" --logdir logs/at0_int4 \
     --max_steps 1 --seed 0 --param_drift_every 0 \
     --te_quantization int4 --sana_video_vae_dtype fp32 \
+    --gradient_checkpointing \
     --sample_prompts '' --validation_config None \
     --debug_dump_dir dumps/at0_int4 >>"$LOG" 2>&1
 if [ $? -eq 0 ] \
@@ -44,17 +47,32 @@ if [ $? -eq 0 ] \
 
 # ---------------------------------------------------------------- CHECK 3 --
 say "=== CHECK 3: sana-image LoRA producer/resume/consumer round-trip ==="
-$PY train_sana.py --config train_flow_matching.json \
+# train_flow_matching.json is the SD-era config (carries resume_ckpt=loam...) —
+# the sana-image run gets its own clean config instead.
+cat > "$AT0/train_sana_img.json" <<JSON
+{
+  "model_id": "$IMG",
+  "optimizer_config": "optimizer-1e-6.json",
+  "resolution": 512, "batch_size": 2, "optimizer_batch_size": 2,
+  "lr": 1e-5, "max_epochs": 100, "log_step": 1, "seed": 0,
+  "amp": true, "amp_without_grad_scaler": true,
+  "gradient_checkpointing": true, "disable_textenc_training": true,
+  "te_quantization": "none", "cond_dropout": 0.04,
+  "sample_prompts": "", "validation_config": "None",
+  "save_every": 1, "project_name": "at0_lora"
+}
+JSON
+$PY train_sana.py --config "$AT0/train_sana_img.json" \
     --model_id "$IMG" --data_root "$IDATA" --logdir logs/at0_lora \
-    --max_steps 1 --seed 0 --lora --save_every 1 --batch_size 2 \
+    --max_steps 1 --seed 0 --lora --save_every 1 \
     --sample_prompts '' --validation_config None \
     >>"$LOG" 2>&1
 SAVED_LORA=$(find logs/at0_lora -type d -name "gs1" | head -1)
 if [ -n "$SAVED_LORA" ] && [ -f "$SAVED_LORA/pytorch_lora_weights.safetensors" ]; then
   say "producer wrote $SAVED_LORA"
-  $PY train_sana.py --config train_flow_matching.json \
+  $PY train_sana.py --config "$AT0/train_sana_img.json" \
       --model_id "$IMG" --data_root "$IDATA" --logdir logs/at0_lora_resume \
-      --max_steps 1 --seed 0 --lora --batch_size 2 \
+      --max_steps 1 --seed 0 --lora \
       --sample_prompts '' --validation_config None \
       --lora_resume "$SAVED_LORA" >>"$LOG" 2>&1 \
     && say "resume loaded" || say "CHECK-3b-FAIL"
@@ -80,11 +98,23 @@ fi
 
 # ---------------------------------------------------------------- CHECK 4 --
 say "=== CHECK 4: teacher on a VIDEO base (spec.backbone_class resolution) ==="
-# safetensors.torch.load_model wants the transformer state-dict file; the HF
-# snapshot's transformer subfolder ships exactly that.
-TDIR=$(find /root/.cache/huggingface/hub -path "*SANA-Video*/snapshots/*/transformer" -type d | head -1)
-TFILE=$(find "$TDIR" -name "*.safetensors" | head -1)
-say "teacher checkpoint: $TFILE"
+# safetensors.torch.load_model needs a state dict with EXACTLY the model's keys;
+# the HF snapshot ships sharded/index files, so build the teacher checkpoint
+# from the video transformer itself (guaranteed key match, base weights).
+TFILE=$AT0/teacher_src.safetensors
+if [ ! -f "$TFILE" ]; then
+  $PY - "$VIDEO" "$TFILE" <<'EOF' >>"$LOG" 2>&1
+import sys, torch
+from safetensors.torch import save_file
+from diffusers import SanaVideoTransformer3DModel
+pipe_id, out = sys.argv[1:3]
+t = SanaVideoTransformer3DModel.from_pretrained(pipe_id, subfolder="transformer",
+                                               torch_dtype=torch.bfloat16)
+save_file({k: v.cpu() for k, v in t.state_dict().items()}, out)
+print("teacher ckpt written:", out, len(dict(t.state_dict())), "tensors")
+EOF
+fi
+say "teacher checkpoint: $TFILE ($(du -h "$TFILE" 2>/dev/null | cut -f1))"
 $PY train_sana.py --config train_sana_video.json --is_video \
     --model_id "$VIDEO" --data_root "$VDATA" --logdir logs/at0_teacher \
     --max_steps 1 --seed 0 --param_drift_every 0 \
