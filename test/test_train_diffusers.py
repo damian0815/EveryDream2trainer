@@ -338,24 +338,34 @@ class TestResolutionStepAndFlagTranslation(unittest.TestCase):
 
 
 class TestTrainDiffusersEndToEndDryRun(unittest.TestCase):
-    """1-step synthetic end-to-end dry run for sana and sana-video."""
+    """Synthetic end-to-end dry runs of train_diffusers_loop (bd s6t.5, bd fmd)."""
 
-    def _run_one_step_for_spec(self, base_id: str):
+    def _dry_run(self, base_id: str, *, max_epochs: int = 1, max_steps: int | None = 1,
+                 batches_per_epoch: int = 1, extra_argv: tuple[str, ...] = ()):
+        """Drive the real training loop on a synthetic model.
+
+        Returns the checkpoint path of every ``save_diffusers_model`` call, so a
+        test can read which epochs got saved. ``--save_every`` is set above any
+        step count used here: the step cadence then never fires, leaving only the
+        epoch cadence under test plus the loop's unconditional final save.
+        """
         spec = spec_for(base_id)
         model = _make_synthetic_model(spec)
         argv = [
             "--model_id", f"dummy/{base_id}",
             "--base", base_id,
-            "--max_epochs", "1",
-            "--max_steps", "1",
+            "--max_epochs", str(max_epochs),
             "--batch_size", "2",
             "--resolution", "256",
-            "--save_every", "100",
+            "--save_every", "100000",
             "--log_step", "1",
             "--ema_device", "cpu",
             "--ema_decay_rate", "0.99",
             "--ema_update_interval", "0",
         ]
+        if max_steps is not None:
+            argv += ["--max_steps", str(max_steps)]
+        argv += list(extra_argv)
         if spec.is_video:
             argv.append("--is_video")
         args, resolved_spec = _parse_diffusers(argv)
@@ -378,6 +388,7 @@ class TestTrainDiffusersEndToEndDryRun(unittest.TestCase):
                 "loss_scale": torch.ones(2),
                 "runt_size": 0,
             }
+            batches = [batch] * batches_per_epoch
 
             class _FakeDataset:
                 def shuffle(self, **kwargs):
@@ -404,7 +415,7 @@ class TestTrainDiffusersEndToEndDryRun(unittest.TestCase):
                     ed_optimizer=opt,
                     tv=tv,
                     dataset=_FakeDataset(),
-                    data_loader=[batch],
+                    data_loader=batches,
                     log_writer=_DummyWriter(),
                     device=device,
                     args=args,
@@ -414,8 +425,47 @@ class TestTrainDiffusersEndToEndDryRun(unittest.TestCase):
                     validator=None,
                 )
 
-            self.assertEqual(opt.step_count, 1)
-            self.assertGreaterEqual(mock_save.call_count, 1)
+            expected_steps = (max_steps if max_steps is not None
+                              else max_epochs * batches_per_epoch)
+            self.assertEqual(opt.step_count, expected_steps)
+            return [call.args[0] for call in mock_save.call_args_list]
+
+    def _run_one_step_for_spec(self, base_id: str):
+        self.assertGreaterEqual(len(self._dry_run(base_id)), 1)
+
+    def _saved_epochs(self, ckpt_paths):
+        """Epoch numbers read back out of _make_ckpt_path()-style directory names."""
+        return [os.path.basename(path).split("-ep")[1].split("-")[0] for path in ckpt_paths]
+
+    def test_save_epoch_predicate_uses_pre_increment_local_step(self):
+        """Guard for bd fmd: the loop has to ask BEFORE advancing local_step.
+
+        ``local_step == 0`` only holds on the way into a step, so evaluating the
+        predicate after ``local_step += 1`` made --save_every_n_epochs dead code.
+        """
+        args = Namespace(save_every_n_epochs=2, save_ckpts_from_n_epochs=0, max_epochs=6)
+        fired = [(epoch, step)
+                 for epoch in range(6)
+                 for step in range(2)
+                 if train_diffusers._is_first_step_of_save_epoch(epoch, step, args)]
+        self.assertEqual(fired, [(2, 0), (4, 0)])
+        post_increment = [(epoch, step)
+                          for epoch in range(6)
+                          for step in range(2)
+                          if train_diffusers._is_first_step_of_save_epoch(epoch, step + 1, args)]
+        self.assertEqual(post_increment, [])
+
+    def test_epoch_cadence_saves_fire_in_the_real_loop(self):
+        """6 epochs x 2 steps with --save_every_n_epochs 2 saves epochs 2 and 4."""
+        ckpts = self._dry_run("sana", max_epochs=6, max_steps=None, batches_per_epoch=2,
+                              extra_argv=["--save_every_n_epochs", "2"])
+        # epochs 2 and 4 from the cadence, then the loop's unconditional final save
+        self.assertEqual(self._saved_epochs(ckpts), ["02", "04", "05"])
+
+    def test_disabled_epoch_cadence_leaves_only_the_final_save(self):
+        ckpts = self._dry_run("sana", max_epochs=4, max_steps=None, batches_per_epoch=1,
+                              extra_argv=["--save_every_n_epochs", "0"])
+        self.assertEqual(self._saved_epochs(ckpts), ["03"])
 
     def test_one_step_dry_run_sana_image(self):
         self._run_one_step_for_spec("sana")

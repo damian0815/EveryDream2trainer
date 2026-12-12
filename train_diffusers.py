@@ -455,6 +455,13 @@ def train_diffusers_loop(
                     save_fn=plugin_runner_save_fn,
                 )
 
+            # Snapshot the epoch-cadence test BEFORE the counters advance.
+            # `local_step == 0` means "this is the epoch's first step", which is
+            # only true here; asking it after `local_step += 1` made the check
+            # unreachable, so --save_every_n_epochs silently never fired in
+            # train_diffusers.py (bd EveryDream2trainer-fmd).
+            epoch_save_due = _is_first_step_of_save_epoch(epoch, local_step, args)
+
             global_step += 1
             local_step += 1
 
@@ -465,7 +472,7 @@ def train_diffusers_loop(
                 should_stop = True
                 should_save = True
 
-            if _is_first_step_of_save_epoch(epoch, local_step, args):
+            if epoch_save_due:
                 logging.info(f" Saving model, {args.save_every_n_epochs} epochs at step {tv.global_step}")
                 should_save = True
 
