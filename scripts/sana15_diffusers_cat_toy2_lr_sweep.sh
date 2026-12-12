@@ -17,6 +17,7 @@
 # checkout-specific — pass everything through the environment:
 #   PY         python interpreter   (default .venv/bin/python)
 #   CONFIG     training config      (default sana15-diffusers-cat-toy2-sweep.json)
+#   LRS        LR list              (default "1e-4 3e-4 1e-3"; set to re-run one LR)
 #   LOG_DIR    runtime log dir      (default $HOME/ed-sweep-logs/<sweep>)
 #   MASTER_LOG master log file      (default $LOG_DIR/sweep_master.log)
 #
@@ -39,12 +40,15 @@ cd "$(dirname "$0")/.." || exit 1
 
 PY="${PY:-.venv/bin/python}"
 CONFIG="${CONFIG:-sana15-diffusers-cat-toy2-sweep.json}"
+# LRS exists so an aborted run can be re-run alone without re-running the
+# completed ones; the default is the bead's full sweep.
+LRS="${LRS:-1e-4 3e-4 1e-3}"
 LOG_DIR="${LOG_DIR:-${HOME:-/tmp}/ed-sweep-logs/sana15-diffusers-cat-toy2-lr-sweep}"
 mkdir -p "$LOG_DIR" || exit 1
 MASTER="${MASTER_LOG:-${LOG_DIR}/sweep_master.log}"
 
-echo "=== sweep start pid=$$ config=${CONFIG} $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$MASTER"
-for LR in 1e-4 3e-4 1e-3; do
+echo "=== sweep start pid=$$ config=${CONFIG} lrs=[ ${LRS} ] $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$MASTER"
+for LR in ${LRS}; do
   LOG="${LOG_DIR}/sweep_lr${LR}.log"
   RUN_LOGDIR="logs/sana15-diffusers-cat-toy2-lr${LR}"
   echo "=== lr=${LR} start log=${LOG} logdir=${RUN_LOGDIR} $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$MASTER"
