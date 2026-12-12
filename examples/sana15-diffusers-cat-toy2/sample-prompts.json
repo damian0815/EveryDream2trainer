@@ -1,0 +1,24 @@
+{
+  "doc": "Sampling recipe for examples/sana15-diffusers-cat-toy2/sana15-diffusers-cat-toy2-lora.json. Model-card settings for SANA1.5_1.6B_1024px_diffusers: 20 flow-matching steps at CFG 4.5, fixed seed 555, 1024x1024. 'cat-toy2' is the single-token trigger used by every caption in examples/cat-toy2/data/cat-toy2. This run uses standard ED conditioning dropout (sana_cond_dropout=reencode), so no trained SANA null-embedding buffer is involved and the adapter alone reproduces the concept — no sana_y_embedding.safetensors sidecar.",
+  "batch_size": 1,
+  "seed": 555,
+  "cfgs": [4.5],
+  "scheduler": "flow-matching",
+  "num_inference_steps": 20,
+  "show_progress_bars": true,
+  "generate_pretrain_samples": true,
+  "generate_samples_every_n_steps": null,
+  "generate_samples_every_n_epochs": 10,
+  "samples": [
+    {
+      "prompt": "a cat-toy2 on a wooden desk"
+    },
+    {
+      "prompt": "a cat-toy2 on a sofa"
+    },
+    {
+      "prompt": "a cat-toy2 riding a bicycle",
+      "size": [1024, 1024]
+    }
+  ]
+}
