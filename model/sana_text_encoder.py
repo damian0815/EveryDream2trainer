@@ -22,7 +22,8 @@ def encode_prompts(
     max_sequence_length: int = 300,
     complex_human_instruction: Optional[list[str]] = None,
     dtype: torch.dtype = torch.bfloat16,
-    slice_size: int=None
+    slice_size: int=None,
+    pad_to_max_length: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Encodes a list of captions using the Gemma text encoder.
@@ -37,6 +38,9 @@ def encode_prompts(
                                     every caption (mirrors SANA's chi_prompt feature).
         dtype               : Float dtype for the output embeddings.
         slice_size          : Max size of internal processing batch slices (saves VRAM)
+        pad_to_max_length   : Pad every caption to the full token budget instead of to
+                              the batch's longest (matches upstream Sana's null-embed
+                              precompute, which stores the full-width "" embedding).
 
     Returns:
         prompt_embeds         (B, N, C) — text embeddings ready for
@@ -59,7 +63,8 @@ def encode_prompts(
                 max_sequence_length=max_sequence_length,
                 complex_human_instruction=complex_human_instruction_slice,
                 dtype=dtype,
-                slice_size=None
+                slice_size=None,
+                pad_to_max_length=pad_to_max_length,
             ))
         all_prompt_embeds, all_attn_mask = list(zip(*results))
         max_n = max(e.shape[1] for e in all_prompt_embeds)
@@ -90,7 +95,7 @@ def encode_prompts(
 
     text_inputs = tokenizer(
         texts,
-        padding="longest",
+        padding="max_length" if pad_to_max_length else "longest",
         max_length=max_length_all,
         truncation=True,
         add_special_tokens=True,

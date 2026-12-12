@@ -1678,7 +1678,11 @@ class EveryDreamOptimizer:
             should_freeze = lambda name: should_freeze_from_optimizer_json(name)
 
         for n, p in unet.named_parameters():
-            p.requires_grad = not should_freeze(n)
+            # _ed_force_trainable: base-mechanism parameters the reference
+            # always trains (e.g. the SANA y_buffer cond-dropout buffer set in
+            # core/conditioning.seed_sana_y_buffer) — freeze regexes target
+            # backbone weights, not these.
+            p.requires_grad = not should_freeze(n) or getattr(p, "_ed_force_trainable", False)
 
         return list(
             itertools.chain(

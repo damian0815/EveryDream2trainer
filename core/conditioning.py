@@ -4,7 +4,9 @@ Mirrors diffusers-ui ``backend/pipeline/capabilities.py``'s lookup tables: the
 base-specific *implementation* of "turn captions into conditioning" lives here,
 keyed by ``TrainBaseSpec.conditioning_kind`` — not in the training entry point.
 ``train_diffusers.py`` stays completely base-agnostic and only calls
-:func:`encode_conditioning` / :func:`encode_null_conditioning`.
+:func:`encode_conditioning` / :func:`encode_null_conditioning` plus the
+cond-dropout dispatchers (:func:`uses_y_buffer_cond_dropout`,
+:func:`apply_y_buffer_cond_dropout`).
 
 Contract of an encoder table entry::
 
@@ -21,6 +23,7 @@ must register an encoder here rather than silently inherit Gemma behaviour.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Union
 
@@ -514,3 +517,137 @@ def encode_null_conditioning(model, device, **kwargs) -> ConditioningBatch:
     encoder = _conditioning_encoder_for(model)
     with torch.no_grad():
         return encoder(model, [""], device, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# SANA reference-parity cond dropout: the learned y_embedding buffer
+# ---------------------------------------------------------------------------
+#
+# Upstream Sana does cond dropout INSIDE the transformer
+# (diffusion/model/nets/sana_blocks.py::CaptionEmbedder.token_drop): dropped
+# rows are replaced with the ``y_embedder.y_embedding`` nn.Parameter — a
+# buffer initialised from the full-width Gemma encoding of "" and then TRAINED
+# for the rest of pretraining — and the attention mask is left untouched.
+# ED's default path instead swaps in a per-step re-encoded "" and zeroes the
+# mask (see debug/sana_ref/README.md row D6). ``--sana_cond_dropout y_buffer``
+# selects the reference mechanism. diffusers' SanaTransformer2DModel dropped
+# CaptionEmbedder entirely, so the diffusers port of the buffer is this module:
+# a ``sana_y_embedding`` (T, C) nn.Parameter registered on the backbone, seeded
+# at load time and saved/restored through checkpoints.
+
+#: Parameter name on the backbone, and the state-dict spellings accepted when
+#: reading an older ED checkpoint or an official-format export.
+Y_EMBEDDING_PARAM = "sana_y_embedding"
+Y_EMBEDDING_STATE_KEYS = (Y_EMBEDDING_PARAM, "y_embedder.y_embedding")
+#: Sidecar file carrying the buffer through LoRA-only saves.
+Y_EMBEDDING_SIDECAR = "sana_y_embedding.safetensors"
+
+
+def uses_y_buffer_cond_dropout(model, args) -> bool:
+    """True when this run should do reference-style y-buffer cond dropout.
+
+    Raises for ``y_buffer`` on a non-SANA base — the mechanism is tied to the
+    gemma_chi conditioning contract (upstream null-embed precompute) and there
+    is no buffer concept elsewhere.
+    """
+    mode = getattr(args, "sana_cond_dropout", "reencode")
+    is_sana = getattr(getattr(model, "spec", None), "conditioning_kind", None) == "gemma_chi"
+    if mode == "y_buffer" and not is_sana:
+        raise ValueError(
+            f"--sana_cond_dropout y_buffer is SANA-only: base "
+            f"{getattr(getattr(model, 'spec', None), 'id', None)!r} does not use "
+            "the gemma_chi conditioning it mirrors."
+        )
+    return is_sana and mode == "y_buffer"
+
+
+def seed_sana_y_buffer(model, pretrained: Optional[torch.Tensor] = None) -> torch.nn.Parameter:
+    """Attach (or refresh) the trainable null-conditioning buffer on the backbone.
+
+    Called from ``load_diffusers_model`` BEFORE the optimizer is built, so the
+    parameter is collected by both ``_apply_unet_freeze`` (full FT) and
+    ``setup_lora_training`` (LoRA — peft froze the base, this parameter is
+    added after that freeze, so it stays trainable like the reference's).
+
+    Args:
+        model: DiffusersTrainingModel container (spec conditioning_kind
+            'gemma_chi'; needs .backbone/.text_encoder/.tokenizer/.dtype).
+        pretrained: buffer value from a resumed checkpoint/sidecar. Without
+            one, the buffer is seeded exactly like upstream precompute: the
+            Gemma encoding of "" padded to full max_length width (pad-token
+            rows included, NOT select_index-cropped, no CHI) — upstream
+            diffusion/model/nets/sana.py lines 396-410.
+    """
+    backbone = model.backbone
+    existing = getattr(backbone, Y_EMBEDDING_PARAM, None)
+    if isinstance(existing, torch.nn.Parameter):
+        if pretrained is not None:
+            with torch.no_grad():
+                existing.data = pretrained.to(existing.device, existing.dtype)
+        return existing
+
+    if pretrained is None:
+        from model.sana_text_encoder import encode_prompts
+        device = model.device
+        model.load_textenc_to_device(device)
+        with torch.no_grad():
+            embeds, _ = encode_prompts(
+                model.tokenizer,
+                model.text_encoder,
+                [""],
+                device,
+                max_sequence_length=model.max_sequence_length,
+                # upstream null embed encodes bare "", CHI is not prepended
+                complex_human_instruction=None,
+                dtype=model.dtype,
+                pad_to_max_length=True,
+            )
+        value = embeds[0]
+    else:
+        value = pretrained
+
+    param = torch.nn.Parameter(value.to(model.device).contiguous())
+    # Exempt from --unet_freeze_regex: the reference trains the buffer as part
+    # of the always-updated model, so parity means it survives freeze configs
+    # (e.g. train_sana_video.json's "freeze .*; unfreeze attn...").
+    param._ed_force_trainable = True
+    backbone.register_parameter(Y_EMBEDDING_PARAM, param)
+    source = "resumed checkpoint" if pretrained is not None else "encoded '' seed"
+    logging.info(
+        f" * SANA y_buffer cond dropout: attached {Y_EMBEDDING_PARAM} "
+        f"{tuple(param.shape)} ({source}), requires_grad=True"
+    )
+    return param
+
+
+def apply_y_buffer_cond_dropout(model, cond: ConditioningBatch,
+                                cd_mask: torch.Tensor) -> ConditioningBatch:
+    """Reference-parity drop: replace flagged rows' embeds with the buffer,
+    leave the attention mask untouched (upstream token_drop replaces only the
+    caption tensor; ``token_num`` rows beyond the batch's N are sliced off,
+    an N wider than the buffer — possible with CHI budgets — zero-pads).
+
+    Uses ``torch.where`` rather than an in-place row write so gradients reach
+    the trainable buffer (embeds arrive from a ``no_grad`` text encode)."""
+    param = getattr(model.backbone, Y_EMBEDDING_PARAM, None)
+    if not isinstance(param, torch.nn.Parameter):
+        raise RuntimeError(
+            "--sana_cond_dropout y_buffer is active but the backbone carries no "
+            f"{Y_EMBEDDING_PARAM!r} parameter — load_diffusers_model did not seed it "
+            "(was the model built through model/diffusers_training_model.py?)."
+        )
+    n = cond.embeds.shape[1]
+    rows = param
+    if rows.shape[0] < n:
+        rows = F.pad(rows, (0, 0, 0, n - rows.shape[0]))
+    elif rows.shape[0] > n:
+        rows = rows[:n]
+    rows = rows.unsqueeze(0).expand(cond.embeds.shape[0], -1, -1)
+    embeds = torch.where(cd_mask.to(cond.embeds.device)[:, None, None],
+                         rows.to(cond.embeds.dtype), cond.embeds)
+    return ConditioningBatch(
+        embeds=embeds,
+        mask=cond.mask,                    # reference parity: mask untouched
+        pooled_embeds=cond.pooled_embeds,
+        extras=dict(cond.extras),
+    )

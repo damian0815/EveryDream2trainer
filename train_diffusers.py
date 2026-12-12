@@ -39,7 +39,9 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm.auto import tqdm
 
 import data.aspects as aspects_module
-from core.conditioning import ConditioningBatch, encode_conditioning, encode_null_conditioning
+from core.conditioning import (ConditioningBatch, apply_y_buffer_cond_dropout,
+                               encode_conditioning, encode_null_conditioning,
+                               uses_y_buffer_cond_dropout)
 from core.flow_match_model import TrainFlowMatchEulerDiscreteScheduler
 from core.latents import encode_latents
 from core.log import LogData, append_epoch_log, do_log_step, do_log_step_optimizer, log_args, setup_local_logger
@@ -625,11 +627,16 @@ def train_diffusers_step(
             os.path.join(getattr(args, "_snapshot_dir", "."), f"gs{tv.global_step:06d}.pickle")
         )
 
-    # Pre-encode null conditioning once for this step
-    model.load_textenc_to_device(device)
-    null_cond = encode_null_conditioning(model, device)
-    if args.offload_text_encoder:
-        model.load_textenc_to_device("cpu")
+    # Pre-encode null conditioning once for this step. SANA y_buffer parity
+    # mode (core/conditioning) drops to the trained buffer instead, so the
+    # re-encode — and the text encoder wake-up it costs — is skipped.
+    y_buffer_drop = uses_y_buffer_cond_dropout(model, args)
+    null_cond = None
+    if not y_buffer_drop:
+        model.load_textenc_to_device(device)
+        null_cond = encode_null_conditioning(model, device)
+        if args.offload_text_encoder:
+            model.load_textenc_to_device("cpu")
 
     # Whole-batch VAE encode + noise (enables full-batch Hungarian matching)
     latent_norm_override = getattr(args, "latent_norm", None)
@@ -677,7 +684,13 @@ def train_diffusers_step(
 
         # Conditional dropout
         cd_mask = _sample_cond_dropout_mask(nibble, n, args.cond_dropout, cond.embeds.device)
-        if cd_mask.any():
+        if y_buffer_drop:
+            # Unconditional even when cd_mask is empty: keeps the trained
+            # buffer inside the autograd graph every step (DDP rejects
+            # intermittently-unused params); a no-op drop still zeroes its
+            # grad contribution without skipping the sync.
+            cond = apply_y_buffer_cond_dropout(model, cond, cd_mask)
+        elif cd_mask.any():
             cond = cond.apply_cond_dropout(cd_mask, null_cond)
 
         stage_dump.dump_stage(cond.embeds, Stage.PROMPT_EMBEDS, extra={"captions": [str(c) for c in captions]})

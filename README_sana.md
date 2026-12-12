@@ -114,6 +114,7 @@ python train_sana.py \
 | `--sample_height` | = first resolution | Height of generated samples |
 | `--sample_width` | = first resolution | Width of generated samples |
 | `--max_sequence_length` | `300` | Gemma token budget |
+| `--sana_cond_dropout` | `reencode` | Cond-dropout mechanism: `reencode` swaps in a per-step re-encoded `""` embed and zeroes the mask; `y_buffer` = strict reference parity — drop replaces rows with a trained `sana_y_embedding` buffer (upstream `CaptionEmbedder.token_drop`), attention mask untouched, buffer trainable and checkpointed (sidecar for LoRA saves) |
 | `--num_train_timesteps` | `1000` | Flow-matching T |
 | `--weighting_scheme` | `logit_normal` | `uniform` or `logit_normal` |
 | `--logit_mean` | `0.0` | Logit-normal mean (ignored for uniform) |

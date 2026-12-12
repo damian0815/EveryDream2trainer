@@ -435,6 +435,12 @@ optimizer updates **bf16 parameters in place**. VAE/text encoder frozen
     (full 300-token padded embed, deliberately **not** `select_index`-cropped) and leaves the
     attention mask untouched; ED swaps in a per-step re-encoded `""` padded to batch length with
     `mask=False`. Same p, different null vector and mask semantics.
+  - **Resolved (bd awj):** `--sana_cond_dropout y_buffer` implements the reference mechanism —
+    a `sana_y_embedding` trainable parameter seeded from the full-width (uncropped) `""` embed,
+    dropped via row-replace with the mask untouched (`core/conditioning.py`). The buffer persists
+    through full-FT state dicts and a `sana_y_embedding.safetensors` sidecar for LoRA saves.
+    Diffusers' `SanaTransformer2DModel` has no `y_embedder` (CaptionEmbedder was dropped in the
+    port), so ED owns the buffer on the backbone module; default mode remains `reencode`.
 - **Batch length handling**: for cache/JIT-embedding path, embeds are trimmed to longest actual
   token then re-padded to batch max (`_trim_to_actual_length` `train_sana.py:76-88`;
   `_pad_to_max_n` `:570-577`).

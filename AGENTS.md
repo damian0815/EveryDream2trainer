@@ -13,7 +13,8 @@ scripts/remote_gpu.sh has helpers.
 | Script | Model type | Required arg |
 |---|---|---|
 | `train.py` | SD / SDXL | `--resume_ckpt` (path, HF repo ID, or `"findlast"`) |
-| `train_sana.py` | SANA (image + video) | `--model_id` (HF hub); add `--is_video` for video |
+| `train_diffusers.py` | Modern diffusers (`sana`, `sana-video`, `zimage`, `krea2`, …) | `--model_id` (HF repo ID or local dir); optional `--base` |
+| `train_sana.py` | SANA (image + video) compatibility wrapper around `train_diffusers.py` | `--model_id` (HF hub); add `--is_video` for video |
 | `evaluate_model.py` | Evaluation | — |
 | `caption.py`, `caption_fl.py`, `caption_kosmos2.py` | Auto-captioning | — |
 | `utils/sample_generator.py` | Standalone inference | `--resume_ckpt` or `--model_id` or `--config` |
@@ -21,9 +22,10 @@ scripts/remote_gpu.sh has helpers.
 ## Config
 
 - All args come from a JSON config (`--config train.json`). **CLI flags override JSON values.**
-- Shared arg parser: `utils/train_args.py` → `build_argparser()` (used by both `train.py` and `train_sana.py`).
+- Shared arg parser: `utils/train_args.py` → `build_argparser()` (used by `train.py`, `train_diffusers.py`, and `train_sana.py`).
 - `train.py` default `--resume_ckpt` is `"sd_v1-5_vae.ckpt"`. Use `"findlast"` to resume the last checkpoint in `--logdir`.
-- `train_sana.py` uses `--model_id` instead of `--resume_ckpt` and supports `--is_video` for SANA video training (see `train_sana_video.json`).
+- `train_diffusers.py` uses `--model_id` (auto-detecting the base via `model/bases.py::detect_base`, or explicit `--base`), supports QLoRA (`--lora --backbone_quantization {int4,int8,torchao_int8,torchao_fp8}`), inference quantization (`--te_quantization`), and frozen de-distillation adapters (`--training_adapter` + `--lora`, e.g. `train_zimage_turbo_qlora.json`).
+- `train_sana.py` is a thin compatibility shim around `train_diffusers.py` preserving all `--sana_*` flags and s78 SANA-video parity defaults (see `train_sana_video.json`).
 
 ## Running
 
@@ -34,7 +36,10 @@ python train.py --config train.json
 # DDP (torchrun wrapper)
 bash scripts/train_ddp.sh --nproc 2 --config train.json
 
-# SANA image
+# Modern diffusers (Z-Image-Turbo QLoRA + frozen training adapter)
+python train_diffusers.py --config train_zimage_turbo_qlora.json
+
+# SANA image (via train_diffusers.py or train_sana.py shim)
 python train_sana.py --config train_flow_matching.json
 
 # SANA video
@@ -67,7 +72,10 @@ Tests use `unittest.TestCase`. Integration tests skip by default unless `ED_INTE
 | Training driver | `core/step.py` → `run_accumulation_loop()` | Nibble-based OOM-robust accumulation, backward, optimizer step |
 | Data pipeline | `data/every_dream.py` → `EveryDreamBatch` | Multi-aspect image loading, caption handling |
 | Model loading (SD) | `model/training_model.py` | SD/SDXL model loading |
-| Model loading (SANA) | `model/sana_training_model.py` | SANA model loading (only transformer saved) |
+| Base registry | `model/bases.py` | Pure-Python `TrainBaseSpec` registry (`sana`, `sana-video`, `zimage`, `krea2`), `detect_base()`, `VALID_QUANT_MODES` |
+| Model loading (Diffusers) | `model/diffusers_training_model.py` | Spec-driven `DiffusersTrainingModel`, QLoRA (`--backbone_quantization`), `--te_quantization`, `--training_adapter`, MLX-affine pre-quantized loader |
+| Diffusers dispatch | `core/conditioning.py`, `core/latents.py`, `core/loss_diffusers.py` | Table-driven text conditioning, VAE latent normalization, and backbone forward/loss/DPO dispatch |
+| Model loading (SANA) | `model/sana_training_model.py` | Thin compatibility wrapper around `diffusers_training_model.py` |
 | Optimizers | `optimizer/optimizers.py` → `EveryDreamOptimizer` | AdamW, CAME, Prodigy, DAdapt, etc. |
 | Plugins | `plugins/plugins.py` → `PluginRunner` | Hooks into training lifecycle |
 | DDP | `utils/distributed.py` | Wrapper, sharding, barrier |
@@ -83,10 +91,13 @@ Tests use `unittest.TestCase`. Integration tests skip by default unless `ED_INTE
 - **Chaining**: `chain*.json` files run multiple training sessions sequentially with config overrides.
 - **Semaphore files**: Create `WANT_SAMPLES_SEMAPHORE_FILE` to trigger mid-training sample generation.
 - **SANA video**: `train_sana.py --is_video` with `data/video_train_item.py` handling. Known to corrupt over time — see `doc/SANA_VIDEO_DEBUG.md` for the pipeline map and ranked suspects.
+- **SANA y_buffer cond dropout**: `--sana_cond_dropout y_buffer` switches cond dropout from ED's re-encoded-`""`/mask-zeroed drop to strict upstream `CaptionEmbedder.token_drop` parity — a trainable `sana_y_embedding` parameter on the backbone (seeded from the full-width `""` encode or restored from checkpoint/sidecar), attention mask untouched, exempt from `--unet_freeze_regex`, saved in full-FT state dicts and `sana_y_embedding.safetensors` for LoRA runs (`core/conditioning.py`). Default `reencode` preserves legacy behaviour.
 - **SANA Gemma license**: Must accept at huggingface.co/google/gemma-2-2b-it and run `huggingface-cli login`.
 - **Data resolvers**: `data_root` accepts folder path, JSON manifest path, or list of both.
 - **Optimizer configs**: Drop-in `optimizer-*.json` files in repo root (e.g. `optimizer-adamw8bit.json`).
 - **Validation**: Configured via `validation_config` JSON; supports held-out split.
+- **Adding a new modern diffusers base**: Add one declarative `TrainBaseSpec` entry in `model/bases.py` (most-specific first), plus table entries in `core/conditioning.py`, `core/latents.py`, or `core/loss_diffusers.py` only if its API is non-standard. `test/test_diffusers_bases.py` automatically tests every registered spec.
+- **Manual GPU smoke-test recipe**: Use `scripts/remote_gpu.sh --sock <sock> --host <user@host> run -- '.venv/bin/python train_diffusers.py --config train_zimage_turbo_qlora.json --max_steps 1'` (supplying host/socket at runtime; verify `sana`, `sana-video`, and `zimage` QLoRA on real weights).
 - **doc/ directory**: Extensive docs for tweaking, optimizers, data prep, etc.
 
 ## Lint & style

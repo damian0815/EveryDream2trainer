@@ -40,6 +40,8 @@ import safetensors
 import torch
 import torch.nn as nn
 
+from core.conditioning import (Y_EMBEDDING_PARAM, Y_EMBEDDING_SIDECAR,
+                               Y_EMBEDDING_STATE_KEYS, seed_sana_y_buffer)
 from model.bases import TrainBaseSpec, quant_backend
 from model.dtype_utils import resolve_dtype
 from model.mlx_affine import load_prequant_safetensors_dir
@@ -405,6 +407,14 @@ def load_diffusers_model(args, spec: TrainBaseSpec) -> DiffusersTrainingModel:
     support. Freezes the text encoder(s) (unless the base declares
     ``te_trainable`` and the user enabled it) and the VAE.
     """
+    y_buffer_mode = getattr(args, "sana_cond_dropout", "reencode") == "y_buffer"
+    if y_buffer_mode and getattr(spec, "conditioning_kind", None) != "gemma_chi":
+        raise ValueError(
+            f"--sana_cond_dropout y_buffer is SANA-only: base {spec.id!r} uses "
+            f"conditioning_kind {spec.conditioning_kind!r}. Use --cond_dropout "
+            "with the default 'reencode' mode on this base."
+        )
+
     if _detect_prequantized(args.model_id) == "mlx_affine":
         pipe, components_quantized = _load_prequantized_pipeline(args, spec)
     else:
@@ -463,11 +473,26 @@ def load_diffusers_model(args, spec: TrainBaseSpec) -> DiffusersTrainingModel:
     _apply_anchor_reg(pipe, model, args)
     _load_teacher_backbone(pipe, model, args, spec)
 
+    pretrained_y = None
     if args.resume_from is not None:
         logging.info(f" * Resuming from {args.resume_from}")
-        _load_backbone_checkpoint(model.backbone, args.resume_from)
+        # y_buffer mode: the ED/official spelling of the SANA null buffer is
+        # not on the module yet (it is attached below, after LoRA injection, so
+        # peft's base freeze skips it). Extract it here instead of tripping
+        # the strict load, and hand it to the seeder.
+        pretrained_y = _load_backbone_checkpoint(
+            model.backbone, args.resume_from,
+            pop_keys=Y_EMBEDDING_STATE_KEYS if y_buffer_mode else (),
+        )
 
     _apply_lora(args, model, pipe, spec)
+    if y_buffer_mode:
+        if pretrained_y is None and getattr(args, "lora_resume", None):
+            pretrained_y = _load_y_embedding_sidecar(args.lora_resume)
+        seed_sana_y_buffer(model, pretrained=pretrained_y)
+        if getattr(args, "offload_text_encoder", False):
+            # seeding woke the TE up for the ''-encode fallback
+            model.load_textenc_to_device("cpu")
     _apply_self_flow(args, model, pipe, spec)
     _log_ema_resume_hint(args, model)
 
@@ -1213,10 +1238,52 @@ def _log_ema_resume_hint(args, model: DiffusersTrainingModel) -> None:
             logging.info(" * No EMA sidecar found — initialising main EMA from current weights")
 
 
-def _load_backbone_checkpoint(backbone: nn.Module, checkpoint_path: str) -> None:
-    """Loads a safetensors checkpoint into the backbone in-place."""
-    from safetensors.torch import load_model
-    load_model(backbone, checkpoint_path)
+def _load_backbone_checkpoint(backbone: nn.Module, checkpoint_path: str,
+                              pop_keys: tuple = ()) -> Optional[torch.Tensor]:
+    """Loads a safetensors checkpoint into the backbone in-place.
+
+    *pop_keys*: state-dict spellings to extract (returning the first hit)
+    instead of loading — used by --sana_cond_dropout y_buffer, whose parameter
+    is attached to the backbone only after this call, so a strict load would
+    otherwise reject it as an unexpected key.
+    """
+    from safetensors.torch import load_file, load_model
+
+    if not pop_keys:
+        load_model(backbone, checkpoint_path)
+        return None
+    state = load_file(checkpoint_path)
+    found = None
+    for key in pop_keys:
+        tensor = state.pop(key, None)
+        if tensor is not None and found is None:
+            found = tensor
+    backbone.load_state_dict(state, strict=True)
+    return found
+
+
+def _load_y_embedding_sidecar(adapter_path: str) -> Optional[torch.Tensor]:
+    """Find a SANA y_embedding buffer alongside a resumed LoRA: the sidecar
+    file in an adapter directory (save_diffusers_lora), the file itself if a
+    .safetensors path was given directly, or nothing."""
+    from safetensors.torch import load_file
+
+    candidates = []
+    if os.path.isfile(adapter_path):
+        candidates.append(adapter_path)
+        candidates.append(os.path.join(os.path.dirname(adapter_path),
+                                       Y_EMBEDDING_SIDECAR))
+    else:
+        candidates.append(os.path.join(adapter_path, Y_EMBEDDING_SIDECAR))
+    for path in candidates:
+        if not path.lower().endswith(".safetensors") or not os.path.isfile(path):
+            continue
+        state = load_file(path)
+        for key in Y_EMBEDDING_STATE_KEYS:
+            if key in state:
+                logging.info(f" * Loaded SANA y_embedding buffer from {path}")
+                return state[key]
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1327,6 +1394,17 @@ def save_diffusers_lora(model: DiffusersTrainingModel, save_path: str) -> None:
     )
 
     _write_model_id(save_path, model)
+
+    # ── SANA y_buffer sidecar ────────────────────────────────────────────────
+    # A LoRA-only save carries no backbone weights, but the trained SANA null
+    # buffer IS backbone state: persist it so lora_resume restores parity
+    # drops instead of silently re-seeding from ''.
+    y_param = getattr(model.backbone, Y_EMBEDDING_PARAM, None)
+    if isinstance(y_param, torch.nn.Parameter):
+        from safetensors.torch import save_file as _save_file
+        sidecar = os.path.join(save_path, Y_EMBEDDING_SIDECAR)
+        logging.info(f" * Saving SANA y_embedding buffer to {sidecar}")
+        _save_file({Y_EMBEDDING_PARAM: y_param.detach().cpu().contiguous()}, sidecar)
 
     # ── LoRA EMA export + sidecar ────────────────────────────────────────────
     if getattr(model, "lora_ema", None) is not None:

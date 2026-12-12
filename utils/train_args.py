@@ -99,6 +99,17 @@ def build_argparser(
     argparser.add_argument("--loss_scale", type=float, default=1, help="additional loss scaling")
     argparser.add_argument("--cond_dropout_global", type=float, default=None,
                            help="Global conditioning dropout probability multiplier")
+    argparser.add_argument("--sana_cond_dropout", type=str, default="reencode",
+                           choices=["reencode", "y_buffer"],
+                           help="SANA (train_diffusers.py / train_sana.py only): how "
+                                "--cond_dropout replaces a row's conditioning. 'reencode' "
+                                "(current ED behaviour) swaps in a per-step re-encoded "
+                                "empty-string embedding and zeroes the mask. 'y_buffer' is "
+                                "strict reference parity: swap in a trained y_embedding "
+                                "parameter (upstream CaptionEmbedder.token_drop), leave the "
+                                "attention mask untouched, and train the buffer itself. The "
+                                "buffer round-trips through checkpoints (full-FT state dict; "
+                                "sana_y_embedding.safetensors sidecar for LoRA).")
     argparser.add_argument("--data_root", type=str, default="input",
                            help="folder where your training images are")
     argparser.add_argument("--data_multiplier_per_path", type=str, nargs="*", default=[],
