@@ -15,10 +15,13 @@
 # Console logs live OUTSIDE the repository (runtime dir; the GPU box is
 # ephemeral and logs must be pulled, not rebuilt). Nothing here is host- or
 # checkout-specific — pass everything through the environment:
-#   PY         python interpreter   (default .venv/bin/python)
-#   CONFIG     training config      (default sana15-diffusers-cat-toy2-sweep.json)
-#   LRS        LR list              (default "1e-4 3e-4 1e-3"; set to re-run one LR)
-#   LOG_DIR    runtime log dir      (default $HOME/ed-sweep-logs/<sweep>)
+#   PY              python interpreter   (default .venv/bin/python)
+#   CONFIG          training config      (default sana15-diffusers-cat-toy2-sweep.json)
+#   LRS             LR list              (default "1e-4 3e-4 1e-3"; set to re-run one LR)
+#   LOGDIR_PREFIX   per-LR logdir stem   (default logs/sana15-diffusers-cat-toy2-lr;
+#                   set for a variant sweep so its runs never share a logdir with
+#                   another, e.g. logs/sana15-diffusers-cat-toy2-b4-lr)
+#   LOG_DIR         runtime log dir      (default $HOME/ed-sweep-logs/<sweep>)
 #   MASTER_LOG master log file      (default $LOG_DIR/sweep_master.log)
 #
 # Launch (survives an ssh drop):
@@ -43,14 +46,17 @@ CONFIG="${CONFIG:-sana15-diffusers-cat-toy2-sweep.json}"
 # LRS exists so an aborted run can be re-run alone without re-running the
 # completed ones; the default is the bead's full sweep.
 LRS="${LRS:-1e-4 3e-4 1e-3}"
+# Keeps variant sweeps (batch-4, different epoch counts) out of the batch-1
+# logdirs so artifact counts can never be mixed between experiments.
+LOGDIR_PREFIX="${LOGDIR_PREFIX:-logs/sana15-diffusers-cat-toy2-lr}"
 LOG_DIR="${LOG_DIR:-${HOME:-/tmp}/ed-sweep-logs/sana15-diffusers-cat-toy2-lr-sweep}"
 mkdir -p "$LOG_DIR" || exit 1
 MASTER="${MASTER_LOG:-${LOG_DIR}/sweep_master.log}"
 
-echo "=== sweep start pid=$$ config=${CONFIG} lrs=[ ${LRS} ] $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$MASTER"
+echo "=== sweep start pid=$$ config=${CONFIG} lrs=[ ${LRS} ] prefix=${LOGDIR_PREFIX} $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$MASTER"
 for LR in ${LRS}; do
   LOG="${LOG_DIR}/sweep_lr${LR}.log"
-  RUN_LOGDIR="logs/sana15-diffusers-cat-toy2-lr${LR}"
+  RUN_LOGDIR="${LOGDIR_PREFIX}${LR}"
   echo "=== lr=${LR} start log=${LOG} logdir=${RUN_LOGDIR} $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$MASTER"
   "$PY" train_diffusers.py --config "$CONFIG" \
       --lr "$LR" --logdir "$RUN_LOGDIR" > "$LOG" 2>&1
